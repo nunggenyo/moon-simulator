@@ -1,0 +1,1110 @@
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import earthDayUrl from "../assets/earth_atmos_2048.jpg";
+import earthNightUrl from "../assets/earth_lights_2048.png";
+import earthSpecUrl from "../assets/earth_specular_2048.jpg";
+import moonUrl from "../assets/moon_1024.jpg";
+import {
+  DEG,
+  EARTH,
+  EARTH_R,
+  KM_PER_UNIT,
+  M0,
+  MOON,
+  MOON_R,
+  NU0,
+  SUN_R,
+  TWO_PI,
+  eclLon,
+  meanFromTrue,
+  moonState,
+  orbitPoint,
+  phaseIndex,
+  planePoint,
+  sunState,
+  wrap180,
+  wrap360,
+  wrapPi,
+} from "./astro";
+import { earthFrag, earthVert, moonFrag, moonVert, sunFrag, sunVert } from "./shaders";
+
+export type ScaleMode = "real" | "enhanced";
+export type CameraPreset = "earth" | "moonview" | "top" | "side" | "sun" | "free" | "moon";
+
+export interface SimInfo {
+  phaseIndex: number;
+  elongation: number; // sudut Matahari-Bumi-Bulan (0..180)
+  eclipticElongation: number; // 0..360 (0 = Bulan Baru)
+  moonDistanceKm: number;
+  sunDistanceKm: number;
+  illumination: number; // %
+  orbitAngle: number; // 0..360 daripada kedudukan permulaan
+  trueAnomaly: number; // 0..360 daripada perigee
+  days: number;
+  timestampMs: number;
+  siderealCycles: number;
+  synodicCycles: number;
+  moonAge: number;
+  playing: boolean;
+  direction: 1 | -1;
+}
+
+export interface SimOptions {
+  host: HTMLElement;
+  miniEl: HTMLElement;
+  onInfo: (info: SimInfo) => void;
+  onPreset: (p: CameraPreset) => void;
+}
+
+export interface ToggleState {
+  rotateEarth: boolean;
+  terminator: boolean;
+  guides: boolean;
+  labels: boolean;
+  ecliptic: boolean;
+  inclination: boolean; // sudut condong orbit Bulan terhadap satah ekliptik
+}
+
+const INCL_STEPS = 24;
+const MS_PER_DAY = 86_400_000;
+const EPOCH_MS = Date.UTC(2026, 10, 30, 15, 22, 0); // 2026-11-30 23:22:00 +08:00
+
+type LabelKey = "sun" | "earth" | "moon" | "sunarrow" | "inclAngle" | "inclEcl" | "inclMoon" | "inclNode";
+
+const ENH = { sizeMul: 7, sunDist: 3000, sunR: 70 };
+const EARTH_SPIN0 = -101.7 * DEG; // Matahari di atas 101.7°T (Malaysia) pada t = 0
+const AXIS_Y = new THREE.Vector3(0, 1, 0);
+const AXIS_Z = new THREE.Vector3(0, 0, 1);
+
+export class MoonSimulator {
+  private o: SimOptions;
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private miniScene = new THREE.Scene();
+  private miniCam = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
+  private miniMoon: THREE.Mesh;
+
+  private earthMesh: THREE.Mesh;
+  private earthMat: THREE.ShaderMaterial;
+  private moonMesh: THREE.Mesh;
+  private moonMat: THREE.ShaderMaterial;
+  private miniMat: THREE.ShaderMaterial;
+  private sunMesh: THREE.Mesh;
+  private sunMat: THREE.ShaderMaterial;
+  private sunGlow: THREE.Sprite;
+  private moonRing: THREE.LineLoop;
+  private earthRing: THREE.LineLoop;
+  private eclipticDisc: THREE.Group;
+  private sunLine: THREE.Line;
+  private moonLine: THREE.Line;
+  private orbitLine: THREE.LineLoop;
+
+  private labelWrap: HTMLDivElement;
+  private labels: Record<LabelKey, HTMLDivElement>;
+  private labelText: Record<string, string> = {};
+  // anak panah 3D pada garis Bumi–Matahari
+  private sunArrow3D: THREE.Group;
+  private arrowP = new THREE.Vector3();
+  private arrowP2 = new THREE.Vector3();
+  // sudut condong orbit Bulan (5.145°) terhadap satah ekliptik
+  private inclGroup: THREE.Group;
+  private inclDeg = 0;
+  private inclUp = true;
+  private inclGeo!: { sun: THREE.BufferGeometry; tilt: THREE.BufferGeometry; arc: THREE.BufferGeometry; wedge: THREE.BufferGeometry };
+  private inclDyn: THREE.Object3D[] = [];
+  private inclPts = { angle: new THREE.Vector3(), ecl: new THREE.Vector3(), orb: new THREE.Vector3(), node: new THREE.Vector3() };
+
+  // keadaan simulasi
+  private t = 0; // hari relatif terhadap EPOCH_MS
+  private playing = true;
+  private dir: 1 | -1 = 1;
+  private speed = 0.5; // hari / saat
+  private scaleMode: ScaleMode = "real";
+  private toggles: ToggleState = { rotateEarth: true, terminator: true, guides: true, labels: true, ecliptic: true, inclination: false };
+
+  // kamera
+  private preset: CameraPreset = "free";
+  private tween: { t: number; dur: number; p0: THREE.Vector3; t0: THREE.Vector3; f0: number; preset: CameraPreset } | null = null;
+  private earthZoom = 1;
+  private lastSunLon = 0;
+  private lastMoonU = new THREE.Vector3();
+  // Earth View: kunci kedudukan Bulan pada skrin
+  private lockPrev = new THREE.Vector3();
+  private lockCur = new THREE.Vector3();
+  private lockQ = new THREE.Quaternion();
+
+  // seretan
+  private dragging = false;
+  private wasPlaying = false;
+  private dragOffset = 0;
+  private raycaster = new THREE.Raycaster();
+  private orbitPlane = new THREE.Plane();
+  private P = planePoint(0, 1);
+  private Q = planePoint(Math.PI / 2, 1);
+
+  // sementara
+  private moonKm = new THREE.Vector3();
+  private moonU = new THREE.Vector3();
+  private sunDir = new THREE.Vector3(1, 0, 0);
+  private sunRealU = new THREE.Vector3();
+  private toSun = new THREE.Vector3();
+  private tmp = new THREE.Vector3();
+  private tmp2 = new THREE.Vector3();
+  private raf = 0;
+  private last = performance.now();
+  private lastEmit = 0;
+  private ro: ResizeObserver;
+  private disposed = false;
+
+  constructor(opts: SimOptions) {
+    this.o = opts;
+    const host = opts.host;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setClearColor(0x02030a, 1);
+    const dom = this.renderer.domElement;
+    dom.style.display = "block";
+    dom.style.touchAction = "none";
+    dom.style.width = "100%";
+    dom.style.height = "100%";
+    host.appendChild(dom);
+
+    this.camera = new THREE.PerspectiveCamera(50, 1, 0.2, 1_000_000);
+    this.controls = new OrbitControls(this.camera, dom);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.minDistance = 1.5;
+    this.controls.maxDistance = 600_000;
+    this.controls.zoomToCursor = true;
+    this.controls.screenSpacePanning = true;
+    this.controls.zoomSpeed = 1.1;
+    this.controls.addEventListener("start", () => {
+      if (this.preset === "top" || this.preset === "side" || this.preset === "sun") {
+        this.preset = "free";
+        this.o.onPreset("free");
+      }
+    });
+
+    // ---- tekstur ----
+    const loader = new THREE.TextureLoader();
+    const aniso = this.renderer.capabilities.getMaxAnisotropy();
+    const load = (url: string, srgb: boolean) => {
+      const tx = loader.load(url);
+      tx.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      tx.anisotropy = aniso;
+      return tx;
+    };
+    const dayTex = load(earthDayUrl, true);
+    const nightTex = load(earthNightUrl, true);
+    const specTex = load(earthSpecUrl, false);
+    const moonTex = load(moonUrl, true);
+
+    // ---- Bumi ----
+    this.earthMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uDay: { value: dayTex },
+        uNight: { value: nightTex },
+        uSpec: { value: specTex },
+        uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+      },
+      vertexShader: earthVert,
+      fragmentShader: earthFrag,
+    });
+    const earthGroup = new THREE.Group();
+    earthGroup.rotation.x = -EARTH.obliquity; // paksi condong 23.44°
+    this.earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 96), this.earthMat);
+    earthGroup.add(this.earthMesh);
+    this.scene.add(earthGroup);
+
+    // ---- Bulan ----
+    const makeMoonMat = () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: moonTex },
+          uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+          uMoonCenter: { value: new THREE.Vector3() },
+        },
+        vertexShader: moonVert,
+        fragmentShader: moonFrag,
+      });
+    this.moonMat = makeMoonMat();
+    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), this.moonMat);
+    this.scene.add(this.moonMesh);
+
+    this.miniMat = makeMoonMat();
+    this.miniMoon = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), this.miniMat);
+    this.miniScene.add(this.miniMoon);
+
+    // ---- Matahari ----
+    this.sunMat = new THREE.ShaderMaterial({ uniforms: { uTime: { value: 0 } }, vertexShader: sunVert, fragmentShader: sunFrag });
+    this.sunMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 48), this.sunMat);
+    this.scene.add(this.sunMesh);
+    this.sunGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.makeGlowTexture(),
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.85,
+      }),
+    );
+    this.scene.add(this.sunGlow);
+
+    // ---- garisan orbit Bulan (elips sebenar, inklinasi 5.145°) ----
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < 720; i++) {
+      const nu = (i / 720) * TWO_PI;
+      const r = (MOON.a * (1 - MOON.e * MOON.e)) / (1 + MOON.e * Math.cos(nu));
+      pts.push(orbitPoint(nu, r / KM_PER_UNIT));
+    }
+    this.orbitLine = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0x7db4ff, transparent: true, opacity: 0.9 }),
+    );
+    this.scene.add(this.orbitLine);
+
+    // ---- satah ekliptik ----
+    this.eclipticDisc = new THREE.Group();
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(470, 128).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x3a5fa8, transparent: true, opacity: 0.07, side: THREE.DoubleSide, depthWrite: false }),
+    );
+    const ringPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 128; i++) ringPts.push(new THREE.Vector3(Math.cos((i / 128) * TWO_PI) * 470, 0, Math.sin((i / 128) * TWO_PI) * 470));
+    const edge = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(ringPts),
+      new THREE.LineBasicMaterial({ color: 0x4a6fb5, transparent: true, opacity: 0.3 }),
+    );
+    this.eclipticDisc.add(disc, edge);
+    this.scene.add(this.eclipticDisc);
+
+    // ---- garis terminator & garis panduan ----
+    const circ: THREE.Vector3[] = [];
+    for (let i = 0; i < 160; i++) circ.push(new THREE.Vector3(Math.cos((i / 160) * TWO_PI), Math.sin((i / 160) * TWO_PI), 0));
+    const ringGeo = new THREE.BufferGeometry().setFromPoints(circ);
+    this.moonRing = new THREE.LineLoop(ringGeo, new THREE.LineBasicMaterial({ color: 0xffc457, transparent: true, opacity: 0.9 }));
+    this.earthRing = new THREE.LineLoop(ringGeo, new THREE.LineBasicMaterial({ color: 0xffc457, transparent: true, opacity: 0.8 }));
+    this.scene.add(this.moonRing, this.earthRing);
+
+    const mkLine = (color: number, opacity: number) =>
+      new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]),
+        new THREE.LineBasicMaterial({ color, transparent: true, opacity }),
+      );
+    this.sunLine = mkLine(0xffb347, 0.35);
+    this.moonLine = mkLine(0xffffff, 0.35);
+    this.sunLine.frustumCulled = false;
+    this.moonLine.frustumCulled = false;
+    this.scene.add(this.sunLine, this.moonLine);
+
+    // ---- anak panah 3D "ke arah Matahari" ----
+    {
+      const mat = () => new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, depthTest: false, depthWrite: false });
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.72, 10).translate(0, 0.36, 0), mat());
+      const head = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.28, 16).translate(0, 0.86, 0), mat());
+      this.sunArrow3D = new THREE.Group();
+      this.sunArrow3D.add(shaft, head);
+      this.sunArrow3D.renderOrder = 999;
+      shaft.renderOrder = head.renderOrder = 999;
+      shaft.frustumCulled = head.frustumCulled = false;
+      this.sunArrow3D.visible = false;
+      this.scene.add(this.sunArrow3D);
+    }
+
+    // ---- paparan sudut condong orbit Bulan terhadap satah ekliptik ----
+    {
+      const R = MOON.a / KM_PER_UNIT;
+      const Y = new THREE.Vector3(0, 1, 0);
+      const n = new THREE.Vector3().crossVectors(orbitPoint(0, 1).clone(), orbitPoint(Math.PI / 2, 1).clone()).normalize();
+      if (n.y < 0) n.negate();
+      const inc = Math.acos(THREE.MathUtils.clamp(n.y, -1, 1));
+      this.inclDeg = inc / DEG;
+      const nd = new THREE.Vector3().crossVectors(n, Y).normalize();
+      const uE = new THREE.Vector3().crossVectors(Y, nd).normalize();
+      const uO = new THREE.Vector3().crossVectors(n, nd).normalize();
+      if (uO.dot(uE) < 0) uO.negate();
+      this.inclUp = uO.y >= 0;
+
+      const GREEN = 0x66d9a0;
+      const BLUE = 0x7db4ff;
+      const YELLOW = 0xffd24a;
+      const g = new THREE.Group();
+
+      const eclDisc = new THREE.Mesh(
+        new THREE.CircleGeometry(R, 96).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: GREEN, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      const eclPts: THREE.Vector3[] = [];
+      for (let i = 0; i < 128; i++) eclPts.push(new THREE.Vector3(Math.cos((i / 128) * TWO_PI) * R, 0, Math.sin((i / 128) * TWO_PI) * R));
+      const eclRing = new THREE.LineLoop(
+        new THREE.BufferGeometry().setFromPoints(eclPts),
+        new THREE.LineBasicMaterial({ color: GREEN, transparent: true, opacity: 0.85 }),
+      );
+
+      const orbDisc = new THREE.Mesh(
+        new THREE.CircleGeometry(R, 96),
+        new THREE.MeshBasicMaterial({ color: BLUE, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      orbDisc.quaternion.setFromUnitVectors(AXIS_Z, n);
+
+      const nodeLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([nd.clone().multiplyScalar(-R * 1.2), nd.clone().multiplyScalar(R * 1.2)]),
+        new THREE.LineDashedMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, dashSize: R * 0.04, gapSize: R * 0.025 }),
+      );
+      nodeLine.computeLineDistances();
+
+      const mkBuf = (count: number) => {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+        return geo;
+      };
+      this.inclGeo = { sun: mkBuf(2), tilt: mkBuf(2), arc: mkBuf(INCL_STEPS + 1), wedge: mkBuf(INCL_STEPS * 3) };
+      const sunRay = new THREE.Line(this.inclGeo.sun, new THREE.LineBasicMaterial({ color: 0xffb347 }));
+      const tiltRay = new THREE.Line(this.inclGeo.tilt, new THREE.LineBasicMaterial({ color: BLUE }));
+      const arc = new THREE.Line(this.inclGeo.arc, new THREE.LineBasicMaterial({ color: YELLOW }));
+      const wedge = new THREE.Mesh(
+        this.inclGeo.wedge,
+        new THREE.MeshBasicMaterial({ color: YELLOW, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      for (const o of [sunRay, tiltRay, arc, wedge]) o.frustumCulled = false;
+      this.inclDyn = [sunRay, tiltRay, arc, wedge];
+
+      g.add(eclDisc, eclRing, orbDisc, nodeLine, ...this.inclDyn);
+      g.visible = false;
+      this.inclGroup = g;
+      this.scene.add(g);
+
+      this.inclPts.ecl.copy(uE).multiplyScalar(-R);
+      this.inclPts.orb.copy(uO).multiplyScalar(-R);
+      this.inclPts.node.copy(nd).multiplyScalar(R * 1.2);
+    }
+
+    // ---- label HTML ----
+    this.labelWrap = document.createElement("div");
+    this.labelWrap.className = "sim-labels";
+    const mk = (cls: string) => {
+      const d = document.createElement("div");
+      d.className = `sim-label ${cls}`;
+      this.labelWrap.appendChild(d);
+      return d;
+    };
+    this.labels = {
+      sun: mk("sun"),
+      earth: mk("earth"),
+      moon: mk("moon"),
+      sunarrow: mk("sunarrow"),
+      inclAngle: mk("incl-angle"),
+      inclEcl: mk("incl-ecl"),
+      inclMoon: mk("incl-moon"),
+      inclNode: mk("incl-node"),
+    };
+    this.labels.inclAngle.style.color = "#ffd24a";
+    this.labels.inclEcl.style.color = "#66d9a0";
+    this.labels.inclMoon.style.color = "#7db4ff";
+    this.labels.inclNode.style.color = "#ffffff";
+    for (const k of ["inclAngle", "inclEcl", "inclMoon", "inclNode"] as const) this.labels[k].style.whiteSpace = "nowrap";
+    this.labels.sunarrow.style.color = "#ffb347";
+    this.labels.sunarrow.style.whiteSpace = "nowrap";
+    host.appendChild(this.labelWrap);
+
+    // ---- interaksi ----
+    host.addEventListener("pointerdown", this.onPointerDown, { capture: true });
+    host.addEventListener("pointermove", this.onHover);
+    window.addEventListener("pointermove", this.onPointerMove);
+    window.addEventListener("pointerup", this.onPointerUp);
+    window.addEventListener("pointercancel", this.onPointerUp);
+    dom.addEventListener("wheel", this.onWheel, { passive: false });
+
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(host);
+    this.resize();
+
+    const d = this.presetDest("free");
+    this.camera.position.copy(d.pos);
+    this.controls.target.copy(d.target);
+    this.camera.lookAt(d.target);
+    this.camera.updateMatrixWorld();
+    this.applyScale();
+    this.step(0);
+    this.emit(true);
+
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  // ================= API awam =================
+  play() {
+    this.playing = true;
+    this.emit(true);
+  }
+  pause() {
+    this.playing = false;
+    this.emit(true);
+  }
+  toggleReverse() {
+    this.dir = this.dir === 1 ? -1 : 1;
+    this.emit(true);
+  }
+  reset() {
+    this.t = 0;
+    this.playing = false;
+    this.dir = 1;
+    this.step(0);
+    this.emit(true);
+  }
+  setSpeed(daysPerSec: number) {
+    this.speed = daysPerSec;
+  }
+  setTimestamp(ms: number) {
+    if (!Number.isFinite(ms)) return;
+    this.t = (ms - EPOCH_MS) / MS_PER_DAY;
+    this.step(0);
+    this.emit(true);
+  }
+  setOrbitAngle(deg: number) {
+    this.setNu(NU0 + deg * DEG);
+    this.step(0);
+    this.emit(true);
+  }
+  jumpToPhase(angle: number) {
+    for (let i = 0; i < 30; i++) {
+      const diff = wrap180(angle - this.currentD(this.t));
+      if (Math.abs(diff) < 0.005) break;
+      this.t += diff / 12.19;
+    }
+    this.step(0);
+    this.emit(true);
+  }
+  setScale(mode: ScaleMode) {
+    this.scaleMode = mode;
+    this.applyScale();
+  }
+  setToggles(t: ToggleState) {
+    this.toggles = t;
+    this.step(0);
+  }
+  setPreset(p: CameraPreset) {
+    const prev = this.preset;
+    this.preset = p;
+    this.controls.enabled = true;
+    this.controls.zoomToCursor = p !== "moon" && p !== "moonview";
+    if (p === "earth") this.earthZoom = 1;
+    this.o.onPreset(p);
+    if (p === "free" && prev !== "earth" && prev !== "moon" && prev !== "moonview") return;
+    this.startTween(p);
+  }
+  resetView() {
+    this.preset = "free";
+    this.controls.enabled = true;
+    this.controls.zoomToCursor = true;
+    this.o.onPreset("free");
+    this.startTween("free");
+  }
+  async toggleFullscreen() {
+    const el = document.documentElement;
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else if (el.requestFullscreen) await el.requestFullscreen();
+  }
+
+  dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    this.ro.disconnect();
+    const host = this.o.host;
+    host.removeEventListener("pointerdown", this.onPointerDown, { capture: true });
+    host.removeEventListener("pointermove", this.onHover);
+    window.removeEventListener("pointermove", this.onPointerMove);
+    window.removeEventListener("pointerup", this.onPointerUp);
+    window.removeEventListener("pointercancel", this.onPointerUp);
+    this.renderer.domElement.removeEventListener("wheel", this.onWheel);
+    this.controls.dispose();
+    this.renderer.dispose();
+    this.renderer.domElement.remove();
+    this.labelWrap.remove();
+  }
+
+  // ================= dalaman =================
+  private makeGlowTexture() {
+    const c = document.createElement("canvas");
+    c.width = c.height = 256;
+    const g = c.getContext("2d")!;
+    const gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+    gr.addColorStop(0, "rgba(255,240,200,1)");
+    gr.addColorStop(0.12, "rgba(255,200,110,0.55)");
+    gr.addColorStop(0.35, "rgba(255,150,50,0.14)");
+    gr.addColorStop(1, "rgba(255,120,30,0)");
+    g.fillStyle = gr;
+    g.fillRect(0, 0, 256, 256);
+    const tx = new THREE.CanvasTexture(c);
+    tx.colorSpace = THREE.SRGBColorSpace;
+    return tx;
+  }
+
+  private get earthR() {
+    return this.scaleMode === "real" ? EARTH_R : EARTH_R * ENH.sizeMul;
+  }
+  private get moonR() {
+    return this.scaleMode === "real" ? MOON_R : MOON_R * ENH.sizeMul;
+  }
+
+  private applyScale() {
+    this.earthMesh.scale.setScalar(this.earthR);
+    this.moonMesh.scale.setScalar(this.moonR);
+    this.earthRing.scale.setScalar(this.earthR * 1.012);
+    this.moonRing.scale.setScalar(this.moonR * 1.03);
+  }
+
+  private resize() {
+    const w = Math.max(1, this.o.host.clientWidth);
+    const h = Math.max(1, this.o.host.clientHeight);
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private viewDistance() {
+    return 900 * Math.max(1, 1 / this.camera.aspect);
+  }
+
+  private presetDest(p: CameraPreset) {
+    const D = this.viewDistance();
+    const pos = new THREE.Vector3();
+    const target = new THREE.Vector3();
+    let fov = 50;
+    switch (p) {
+      case "top":
+        pos.set(0.001, D * 1.02, 1);
+        break;
+      case "side":
+        pos.set(0, D * 0.04, D);
+        break;
+      case "sun":
+        pos.copy(this.sunDir).multiplyScalar(D * 0.95);
+        pos.y += D * 0.14;
+        break;
+      case "moonview": {
+        const dirE = this.tmp.copy(this.moonU).multiplyScalar(-1).normalize();
+        const right = this.tmp2.crossVectors(dirE, AXIS_Y);
+        if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+        else right.normalize();
+
+        const downAngle = (this.scaleMode === "enhanced" ? -22 : -14) * DEG;
+        pos
+          .copy(dirE)
+          .multiplyScalar(-this.moonR * 5.5)
+          .applyAxisAngle(right, downAngle)
+          .add(this.moonU);
+
+        const vm = new THREE.Vector3().subVectors(this.moonU, pos);
+        const dist = vm.length();
+        vm.normalize();
+        const ve = new THREE.Vector3().copy(pos).multiplyScalar(-1).normalize();
+        const bis = vm.add(ve).normalize();
+        target.copy(pos).addScaledVector(bis, dist);
+        fov = 50;
+        break;
+      }
+      case "earth": {
+        const dirM = this.tmp.copy(this.moonU).normalize();
+        const right = this.tmp2.crossVectors(dirM, AXIS_Y);
+        if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+        else right.normalize();
+
+        const downAngle = (this.scaleMode === "enhanced" ? -22 : -14) * DEG;
+        pos
+          .copy(dirM)
+          .multiplyScalar(-this.earthR * 5.5)
+          .applyAxisAngle(right, downAngle);
+
+        target.set(0, 0, 0);
+        fov = 50;
+        break;
+      }
+      case "moon": {
+        const fromEarth = this.tmp.copy(this.moonU).normalize();
+        const right = this.tmp2.crossVectors(fromEarth, AXIS_Y);
+        if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+        else right.normalize();
+
+        const downAngle = (this.scaleMode === "enhanced" ? -12 : -8) * DEG;
+        const dir = fromEarth.clone().applyAxisAngle(right, downAngle).normalize();
+
+        const distFromMoon = Math.max(this.moonR * 4.5, 0.5);
+        pos.copy(this.moonU).addScaledVector(dir, -distFromMoon);
+        target.copy(this.moonU);
+        fov = 45;
+        break;
+      }
+      default:
+        pos.set(-0.36 * D, 0.4 * D, 0.82 * D);
+    }
+    return { pos, target, fov };
+  }
+
+  private startTween(p: CameraPreset) {
+    this.tween = {
+      t: 0,
+      dur: 1.1,
+      p0: this.camera.position.clone(),
+      t0: this.controls.target.clone(),
+      f0: this.camera.fov,
+      preset: p,
+    };
+  }
+
+  private currentD(t: number) {
+    const m = moonState(t, this.tmp2);
+    const s = sunState(t);
+    return wrap360((eclLon(m.pos) - s.lon) / DEG);
+  }
+
+  private setNu(nu: number) {
+    const Mnew = meanFromTrue(nu, MOON.e);
+    const Mcur = M0 + (TWO_PI * this.t) / MOON.sidereal;
+    const dM = wrapPi(Mnew - Mcur);
+    this.t += (dM / TWO_PI) * MOON.sidereal;
+  }
+
+  private frame = (now: number) => {
+    if (this.disposed) return;
+    this.raf = requestAnimationFrame(this.frame);
+    const dt = Math.min(0.1, (now - this.last) / 1000);
+    this.last = now;
+    if (this.playing && !this.dragging) this.t += this.dir * this.speed * dt;
+    this.step(dt);
+    this.render();
+    if (now - this.lastEmit > 80) this.emit(false);
+  };
+
+  private step(dt: number) {
+    const t = this.t;
+    const ms = moonState(t, this.moonKm);
+    const ss = sunState(t);
+    this.moonU.copy(this.moonKm).multiplyScalar(1 / KM_PER_UNIT);
+    this.sunDir.set(Math.cos(ss.lon), 0, -Math.sin(ss.lon));
+    this.sunRealU.copy(this.sunDir).multiplyScalar(ss.r / KM_PER_UNIT);
+    this.toSun.subVectors(this.sunRealU, this.moonU).normalize();
+
+    // Matahari (paparan)
+    const real = this.scaleMode === "real";
+    const sunDist = real ? ss.r / KM_PER_UNIT : (ENH.sunDist * ss.r) / EARTH.a;
+    const sunR = real ? SUN_R : ENH.sunR;
+    this.sunMesh.position.copy(this.sunDir).multiplyScalar(sunDist);
+    this.sunMesh.scale.setScalar(sunR);
+    this.sunGlow.position.copy(this.sunMesh.position);
+    this.sunGlow.scale.setScalar(sunR * 7);
+    this.sunMat.uniforms.uTime.value += dt;
+
+    // Bumi: putaran diselaraskan dengan masa t dan arah cahaya Matahari
+    if (this.toggles.rotateEarth) {
+      this.earthMesh.rotation.y = EARTH_SPIN0 + (TWO_PI * t) / EARTH.siderealDay;
+    }
+    (this.earthMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
+
+    // Bulan: putaran segerak (tidal locking)
+    const spin = MOON.node + MOON.peri + ms.M + Math.PI;
+    this.moonMesh.position.copy(this.moonU);
+    this.moonMesh.rotation.y = spin;
+    this.miniMoon.rotation.y = spin;
+    for (const m of [this.moonMat, this.miniMat]) {
+      (m.uniforms.uSunDir.value as THREE.Vector3).copy(this.toSun);
+      (m.uniforms.uMoonCenter.value as THREE.Vector3).copy(this.moonU);
+    }
+
+    // garis bantu
+    this.moonRing.position.copy(this.moonU);
+    this.moonRing.quaternion.setFromUnitVectors(AXIS_Z, this.toSun);
+    this.earthRing.quaternion.setFromUnitVectors(AXIS_Z, this.sunDir);
+    this.moonRing.visible = this.earthRing.visible = this.toggles.terminator;
+    this.eclipticDisc.visible = this.toggles.ecliptic;
+    this.inclGroup.visible = this.toggles.inclination;
+    if (this.toggles.inclination) this.updateInclAngle();
+    this.sunLine.visible = this.moonLine.visible = this.toggles.guides;
+    if (this.toggles.guides) {
+      const sa = this.sunLine.geometry.attributes.position as THREE.BufferAttribute;
+      sa.setXYZ(1, this.sunMesh.position.x, this.sunMesh.position.y, this.sunMesh.position.z);
+      sa.needsUpdate = true;
+      const ma = this.moonLine.geometry.attributes.position as THREE.BufferAttribute;
+      ma.setXYZ(1, this.moonU.x, this.moonU.y, this.moonU.z);
+      ma.needsUpdate = true;
+    }
+
+    // ---- kamera ----
+    const sunLon = ss.lon;
+    const dLon = wrapPi(sunLon - this.lastSunLon);
+    this.lastSunLon = sunLon;
+    const moonDelta = this.tmp2.subVectors(this.moonU, this.lastMoonU);
+    const moonDeltaOk = this.lastMoonU.lengthSq() > 0;
+    const md = moonDeltaOk ? moonDelta.clone() : new THREE.Vector3();
+    const prevMoonU = this.lockPrev.copy(this.lastMoonU);
+    this.lastMoonU.copy(this.moonU);
+
+    if (this.tween) {
+      const tw = this.tween;
+      tw.t += dt / tw.dur;
+      const k = Math.min(1, tw.t);
+      const s = k * k * (3 - 2 * k);
+      const dest = this.presetDest(tw.preset);
+      this.camera.position.lerpVectors(tw.p0, dest.pos, s);
+      this.controls.target.lerpVectors(tw.t0, dest.target, s);
+      this.camera.fov = THREE.MathUtils.lerp(tw.f0, dest.fov, s);
+      this.camera.updateProjectionMatrix();
+      if (k >= 1) this.tween = null;
+      if ((tw.preset === "earth" || tw.preset === "moonview") && !this.tween) this.camera.lookAt(this.controls.target);
+      else this.controls.update();
+    } else if (this.preset === "earth") {
+      if (moonDeltaOk && prevMoonU.lengthSq() > 0 && this.moonU.lengthSq() > 0) {
+        this.lockCur.copy(this.moonU).normalize();
+        prevMoonU.normalize();
+        this.lockQ.setFromUnitVectors(prevMoonU, this.lockCur);
+        this.camera.position.applyQuaternion(this.lockQ);
+      }
+      this.controls.update();
+    } else if (this.preset === "moonview") {
+      const oldMoon = this.tmp.copy(this.moonU).sub(md);
+      const relCam = this.camera.position.clone().sub(oldMoon);
+      const relTgt = this.controls.target.clone().sub(oldMoon);
+      if (moonDeltaOk && prevMoonU.lengthSq() > 0 && this.moonU.lengthSq() > 0) {
+        this.lockCur.copy(this.moonU).normalize();
+        prevMoonU.normalize();
+        this.lockQ.setFromUnitVectors(prevMoonU, this.lockCur);
+        relCam.applyQuaternion(this.lockQ);
+        relTgt.applyQuaternion(this.lockQ);
+      }
+      this.camera.position.copy(this.moonU).add(relCam);
+      this.controls.target.copy(this.moonU).add(relTgt);
+      this.controls.update();
+    } else {
+      if (this.preset === "sun") {
+        this.camera.position.applyAxisAngle(AXIS_Y, dLon);
+        this.controls.target.applyAxisAngle(AXIS_Y, dLon);
+      } else if (this.preset === "moon") {
+        this.camera.position.add(md);
+        this.controls.target.add(md);
+      }
+      this.controls.update();
+    }
+    this.updateNearPlane();
+    this.camera.updateMatrixWorld();
+
+    this.updateLabels();
+  }
+
+  private updateNearPlane() {
+    const cam = this.camera.position;
+    const dEarth = cam.length() - this.earthR;
+    const dMoon = cam.distanceTo(this.moonU) - this.moonR;
+    let near = THREE.MathUtils.clamp(Math.min(dEarth, dMoon) * 0.05, 0.01, 2);
+    if (this.preset === "earth" && !this.tween) {
+      near = Math.max(0.01, this.earthR * 0.001);
+    }
+    if (Math.abs(near - this.camera.near) / this.camera.near > 0.01) {
+      this.camera.near = near;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private proj(p: THREE.Vector3) {
+    const vs = this.tmp.copy(p).applyMatrix4(this.camera.matrixWorldInverse);
+    const behind = vs.z > 0;
+    const depth = Math.max(Math.abs(vs.z), 1e-3);
+    const n = this.tmp2.copy(p).project(this.camera);
+    return { x: n.x, y: n.y, behind, depth };
+  }
+
+  private setLabel(key: LabelKey, text: string, x: number, y: number, show: boolean, force = false) {
+    const el = this.labels[key];
+    if (!show || (!force && !this.toggles.labels)) {
+      if (this.labelText[key] !== "hidden") {
+        el.style.display = "none";
+        this.labelText[key] = "hidden";
+      }
+      return;
+    }
+    if (this.labelText[key] !== text) {
+      el.innerHTML = text;
+      this.labelText[key] = text;
+    }
+    el.style.display = "block";
+    el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, 0)`;
+  }
+
+  private updateLabels() {
+    const w = this.o.host.clientWidth;
+    const h = this.o.host.clientHeight;
+    const halfFov = Math.tan((this.camera.fov * DEG) / 2);
+    const pxPerUnit = (depth: number) => (h / 2) / (halfFov * depth);
+
+    {
+      const p = this.proj(this.sunMesh.position);
+      let nx = p.x;
+      let ny = p.y;
+      if (p.behind) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const rad = Math.min(this.sunMesh.scale.x * pxPerUnit(p.depth), 400);
+      const off = p.behind || Math.abs(nx) > 0.92 || Math.abs(ny) > 0.88;
+      let text = "☀ Matahari <span>Sun</span>";
+      if (off) {
+        const m = Math.max(Math.abs(nx) / 0.9, Math.abs(ny) / 0.86, 1e-6);
+        nx /= m;
+        ny /= m;
+        const horiz = Math.abs(nx) / 0.9 > Math.abs(ny) / 0.86;
+        const arrow = horiz ? (nx > 0 ? "→" : "←") : ny > 0 ? "↑" : "↓";
+        text = nx > 0 && horiz ? `☀ Matahari ${arrow}` : `${arrow} ☀ Matahari`;
+      }
+      const sx = (nx * 0.5 + 0.5) * w;
+      const sy = (-ny * 0.5 + 0.5) * h + (off ? 0 : rad + 8);
+      this.setLabel("sun", text, sx, sy, true);
+    }
+
+    this.updateSunArrow(w, h);
+    this.updateInclLabels(w, h);
+
+    {
+      const p = this.proj(this.tmp.set(0, 0, 0));
+      const rad = Math.min(this.earthR * pxPerUnit(p.depth), 400);
+      const vis = this.preset !== "earth" && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
+      this.setLabel("earth", "🌍 Bumi <span>Earth</span>", (p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h + rad + 6, vis);
+    }
+    {
+      const p = this.proj(this.moonU);
+      const rad = Math.min(this.moonR * pxPerUnit(p.depth), 400);
+      const vis = this.preset !== "moonview" && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
+      this.setLabel("moon", "🌙 Bulan <span>Moon</span>", (p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h + rad + 6, vis);
+    }
+  }
+
+  private updateSunArrow(w: number, h: number) {
+    const arrow = this.sunArrow3D;
+    if (!this.toggles.guides || !this.toggles.labels) {
+      arrow.visible = false;
+      this.setLabel("sunarrow", "", 0, 0, false);
+      return;
+    }
+    const halfFov = Math.tan((this.camera.fov * DEG) / 2);
+    const depth = Math.max(this.camera.position.length(), 1e-3);
+    const unitPerPx = (2 * halfFov * depth) / h;
+    const lenPx = w < 520 ? 52 : 72;
+    const len = lenPx * unitPerPx;
+    const gap = 6 * unitPerPx;
+
+    const startD = this.earthR + gap;
+    arrow.position.copy(this.sunDir).multiplyScalar(startD);
+    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.sunDir);
+    arrow.scale.setScalar(len);
+    arrow.visible = true;
+
+    const ps = this.proj(this.arrowP.copy(this.sunDir).multiplyScalar(startD));
+    const pm = this.proj(this.arrowP2.copy(this.sunDir).multiplyScalar(startD + len / 2));
+    if (ps.behind || pm.behind || Math.abs(pm.x) > 1 || Math.abs(pm.y) > 1) {
+      this.setLabel("sunarrow", "", 0, 0, false);
+      return;
+    }
+    const sx = (pm.x * 0.5 + 0.5) * w;
+    const sy = (-pm.y * 0.5 + 0.5) * h;
+    const dx = ((pm.x - ps.x) * w) / 2;
+    const dy = (-(pm.y - ps.y) * h) / 2;
+    const dl = Math.hypot(dx, dy);
+    let nx = 0;
+    let ny = -1;
+    if (dl > 1) {
+      nx = -dy / dl;
+      ny = dx / dl;
+      if (ny > 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+    }
+    const off = 16 + Math.abs(nx) * 80;
+    this.setLabel("sunarrow", "☀ Ke arah Matahari <span>To the Sun</span>", sx + nx * off, sy + ny * off - 8, true);
+  }
+
+  private updateInclAngle() {
+    const i = this.inclDeg * DEG;
+    const R = MOON.a / KM_PER_UNIT;
+    const len = R * 1.0;
+    const rho = R * 0.6;
+    const sd = this.sunDir;
+    const G = this.inclGeo;
+    const set = (geo: THREE.BufferGeometry, k: number, x: number, y: number, z: number) => {
+      (geo.attributes.position as THREE.BufferAttribute).setXYZ(k, x, y, z);
+    };
+
+    set(G.sun, 0, 0, 0, 0);
+    set(G.sun, 1, sd.x * len, 0, sd.z * len);
+    set(G.tilt, 0, 0, 0, 0);
+    set(G.tilt, 1, sd.x * Math.cos(i) * len, -Math.sin(i) * len, sd.z * Math.cos(i) * len);
+
+    for (let k = 0; k <= INCL_STEPS; k++) {
+      const th = (i * k) / INCL_STEPS;
+      set(G.arc, k, sd.x * Math.cos(th) * rho, -Math.sin(th) * rho, sd.z * Math.cos(th) * rho);
+    }
+    const A = G.arc.attributes.position as THREE.BufferAttribute;
+    const W = G.wedge.attributes.position as THREE.BufferAttribute;
+    for (let k = 0; k < INCL_STEPS; k++) {
+      W.setXYZ(k * 3, 0, 0, 0);
+      W.setXYZ(k * 3 + 1, A.getX(k), A.getY(k), A.getZ(k));
+      W.setXYZ(k * 3 + 2, A.getX(k + 1), A.getY(k + 1), A.getZ(k + 1));
+    }
+    for (const g of [G.sun, G.tilt, G.arc, G.wedge]) (g.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+    const mid = i / 2;
+    this.inclPts.angle.set(sd.x * Math.cos(mid) * rho * 1.3, -Math.sin(mid) * rho * 1.3, sd.z * Math.cos(mid) * rho * 1.3);
+  }
+
+  private updateInclLabels(w: number, h: number) {
+    const on = this.toggles.inclination;
+    const items: [LabelKey, string, THREE.Vector3, number, boolean][] = [
+      ["inclAngle", `∠ ${this.inclDeg.toFixed(3)}° <span>Sudut condong orbit Bulan</span>`, this.inclPts.angle, 10, true],
+      ["inclEcl", "Satah ekliptik <span>orbit Bumi–Matahari</span>", this.inclPts.ecl, this.inclUp ? -16 : 4, false],
+      ["inclMoon", "Satah orbit Bulan", this.inclPts.orb, this.inclUp ? 4 : -16, false],
+      ["inclNode", "Garis nod", this.inclPts.node, 4, false],
+    ];
+    for (const [key, text, v, dy, force] of items) {
+      if (!on) {
+        this.setLabel(key, "", 0, 0, false, true);
+        continue;
+      }
+      const p = this.proj(v);
+      const vis = !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
+      this.setLabel(key, text, (p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h + dy, vis, force);
+    }
+  }
+
+  private render() {
+    const r = this.renderer;
+    const dom = r.domElement;
+    r.setScissorTest(false);
+    r.setViewport(0, 0, dom.clientWidth, dom.clientHeight);
+    r.render(this.scene, this.camera);
+
+    const mr = this.o.miniEl.getBoundingClientRect();
+    if (mr.width > 8 && mr.height > 8) {
+      const cr = dom.getBoundingClientRect();
+      const x = mr.left - cr.left;
+      const y = cr.height - (mr.bottom - cr.top);
+      this.miniCam.position.copy(this.moonU).multiplyScalar(-1).normalize().multiplyScalar(3.6);
+      this.miniCam.up.set(0, 1, 0);
+      this.miniCam.lookAt(0, 0, 0);
+      this.miniCam.aspect = mr.width / mr.height;
+      this.miniCam.updateProjectionMatrix();
+      r.setScissorTest(true);
+      r.setViewport(x, y, mr.width, mr.height);
+      r.setScissor(x, y, mr.width, mr.height);
+      r.render(this.miniScene, this.miniCam);
+      r.setScissorTest(false);
+    }
+  }
+
+  private computeInfo(): SimInfo {
+    const sunDirE = this.sunDir;
+    const moonDirE = this.tmp.copy(this.moonU).normalize();
+    const elong = Math.acos(THREE.MathUtils.clamp(sunDirE.dot(moonDirE), -1, 1)) / DEG;
+    const toEarth = this.tmp2.copy(this.moonU).multiplyScalar(-1).normalize();
+    const phaseAngle = Math.acos(THREE.MathUtils.clamp(this.toSun.dot(toEarth), -1, 1));
+    const illum = ((1 + Math.cos(phaseAngle)) / 2) * 100;
+    const ss = sunState(this.t);
+    const D = wrap360((eclLon(this.moonU) - ss.lon) / DEG);
+    const ms = moonState(this.t, this.moonKm);
+    return {
+      phaseIndex: phaseIndex(D),
+      elongation: elong,
+      eclipticElongation: D,
+      moonDistanceKm: ms.r,
+      sunDistanceKm: ss.r,
+      illumination: illum,
+      orbitAngle: wrap360((ms.nu - NU0) / DEG),
+      trueAnomaly: wrap360(ms.nu / DEG),
+      days: this.t,
+      timestampMs: EPOCH_MS + this.t * MS_PER_DAY,
+      siderealCycles: this.t / MOON.sidereal,
+      synodicCycles: this.t / MOON.synodic,
+      moonAge: (D / 360) * MOON.synodic,
+      playing: this.playing,
+      direction: this.dir,
+    };
+  }
+
+  private emit(force: boolean) {
+    const now = performance.now();
+    if (!force && now - this.lastEmit < 80) return;
+    this.lastEmit = now;
+    this.o.onInfo(this.computeInfo());
+  }
+
+  // ---------- seret Bulan ----------
+  private pointerNdc(e: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  }
+
+  private planeAngle(e: PointerEvent): number | null {
+    this.raycaster.setFromCamera(this.pointerNdc(e), this.camera);
+    const n = planePoint(0, 1).cross(planePoint(Math.PI / 2, 1)).normalize();
+    this.orbitPlane.set(n, 0);
+    const hit = this.raycaster.ray.intersectPlane(this.orbitPlane, new THREE.Vector3());
+    if (!hit) return null;
+    return Math.atan2(hit.dot(this.Q), hit.dot(this.P));
+  }
+
+  private nearMoon(e: PointerEvent) {
+    if (this.preset === "earth" || this.preset === "moonview") return false;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const p = this.proj(this.moonU);
+    if (p.behind) return false;
+    const sx = (p.x * 0.5 + 0.5) * rect.width + rect.left;
+    const sy = (-p.y * 0.5 + 0.5) * rect.height + rect.top;
+    const halfFov = Math.tan((this.camera.fov * DEG) / 2);
+    const radPx = (this.moonR / p.depth) * (rect.height / 2 / halfFov);
+    const thr = Math.max(radPx + 8, e.pointerType === "touch" ? 38 : 22);
+    return Math.hypot(e.clientX - sx, e.clientY - sy) < thr;
+  }
+
+  private onHover = (e: PointerEvent) => {
+    if (this.dragging || e.pointerType === "touch") return;
+    this.renderer.domElement.style.cursor = this.nearMoon(e) ? "grab" : "";
+  };
+
+  private onPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (!this.nearMoon(e)) return;
+    const u = this.planeAngle(e);
+    e.stopPropagation();
+    e.preventDefault();
+    this.dragging = true;
+    this.wasPlaying = this.playing;
+    this.playing = false;
+    this.controls.enabled = false;
+    const ms = moonState(this.t, this.moonKm);
+    this.dragOffset = u === null ? 0 : wrapPi(MOON.peri + ms.nu - u);
+    this.renderer.domElement.style.cursor = "grabbing";
+    this.emit(true);
+  };
+
+  private onPointerMove = (e: PointerEvent) => {
+    if (!this.dragging) return;
+    const u = this.planeAngle(e);
+    if (u === null) return;
+    this.setNu(u + this.dragOffset - MOON.peri);
+    this.emit(false);
+  };
+
+  private onPointerUp = () => {
+    if (!this.dragging) return;
+    this.dragging = false;
+    this.playing = this.wasPlaying;
+    this.controls.enabled = this.preset !== "earth";
+    this.renderer.domElement.style.cursor = "";
+    this.emit(true);
+  };
+
+  private onWheel = (e: WheelEvent) => {
+    if (this.preset !== "earth") return;
+    e.preventDefault();
+    this.earthZoom = THREE.MathUtils.clamp(this.earthZoom * Math.exp(e.deltaY * 0.0012), 0.2, 8);
+  };
+}
