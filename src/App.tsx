@@ -14,6 +14,7 @@ const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
   { id: "sun", label: "Sun View", hint: "Sistem dilihat dari arah Matahari" },
   { id: "free", label: "Free View", hint: "Kawalan kamera bebas" },
   { id: "moon", label: "Moon Close-up", hint: "Dekati Bulan dan ikut pergerakannya" },
+  { id: "earthclose", label: "Earth Close-up", hint: "Dekati Bumi dari sisi Bulan dan ikut arah Bulan (songsang Moon Close-up)" },
 ];
 
 const fmt = (n: number, d = 1) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -28,17 +29,21 @@ function formatDuration(days: number) {
   return `${sign}${d} hari ${h} jam ${m} min`;
 }
 
+const MYT = "Asia/Kuala_Lumpur"; // UTC+8, tanpa waktu musim panas
+const MYT_OFFSET_MS = 8 * 3_600_000;
+
 function formatDateTime(ms: number) {
   return new Intl.DateTimeFormat("ms-MY", {
+    timeZone: MYT,
     dateStyle: "medium",
     timeStyle: "medium",
-  }).format(new Date(ms));
+  }).format(new Date(ms)) + " MYT";
 }
 
 function toLocalInputValue(ms: number) {
-  const d = new Date(ms);
+  const d = new Date(ms + MYT_OFFSET_MS); // baca komponen UTC bagi masa yang sudah dianjak ke MYT
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 function Row({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -94,11 +99,16 @@ function InfoPanel({ info, onJump }: { info: SimInfo | null; onJump: (a: number)
         <div className="text-[12px] text-slate-400">{ph.ms}</div>
       </div>
       <Row label="Tarikh & masa" value={formatDateTime(info.timestampMs)} sub={formatDuration(info.days)} />
+      <Row
+        label="Matahari tepat di atas"
+        value={`${fmt(Math.abs(info.subsolarLon))}°${info.subsolarLon >= 0 ? "T" : "B"}`}
+        sub="longitud subsolar mengikut tarikh & masa"
+      />
       <Row label="Elongasi Bulan–Matahari" value={`${fmt(info.elongation)}°`} sub={`elongasi ekliptik ${fmt(info.eclipticElongation)}°`} />
       <Row label="Permukaan bercahaya" value={`${fmt(info.illumination)} %`} sub={`umur Bulan ≈ ${fmt(info.moonAge)} hari`} />
       <Row label="Jarak Bumi–Bulan" value={`${fmt(info.moonDistanceKm, 0)} km`} sub={`perigee 362 600 · apogee 405 400 km`} />
       <Row label="Jarak Bumi–Matahari" value={`${fmt(info.sunDistanceKm / 1e6, 3)} juta km`} sub={`${fmt(info.sunDistanceKm / 149597870.7, 4)} AU`} />
-      <Row label="Kedudukan dalam orbit" value={`${fmt(info.orbitAngle)}°`} sub={`anomali benar (dari perigee) ${fmt(info.trueAnomaly)}°`} />
+      <Row label="Longitud ekliptik Bulan" value={`${fmt(info.orbitAngle)}°`} sub={`anomali benar (dari perigee) ${fmt(info.trueAnomaly)}°`} />
       <Row label="Tempoh simulasi" value={`${fmt(info.days, 2)} hari`} sub={formatDuration(info.days)} />
 
       <div className="mt-3 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] leading-relaxed text-slate-300">
@@ -243,7 +253,7 @@ export default function App() {
           value={info ? toLocalInputValue(info.timestampMs) : ""}
           onChange={(e) => {
             if (!e.target.value) return;
-            const parsed = new Date(e.target.value).getTime();
+            const parsed = new Date(`${e.target.value}+08:00`).getTime();
             if (!Number.isNaN(parsed)) sim()?.setTimestamp(parsed);
           }}
         />
@@ -277,7 +287,7 @@ export default function App() {
         </div>
         <input id="orbit" type="range" min={0} max={360} step={0.1} value={info?.orbitAngle ?? 0} onChange={(e) => sim()?.setOrbitAngle(parseFloat(e.target.value))} />
         <div className="flex justify-between text-[10px] text-slate-500">
-          <span>0° (Bulan Baru, mula)</span>
+          <span>0° (arah ekuinoks vernal)</span>
           <span>360°</span>
         </div>
         <div className="text-[11px] text-slate-500 mt-0.5">Atau seret Bulan terus pada paparan 3D.</div>

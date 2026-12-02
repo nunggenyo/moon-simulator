@@ -8,17 +8,15 @@ import {
   DEG,
   EARTH,
   EARTH_R,
+  EPOCH_MS,
   KM_PER_UNIT,
-  M0,
   MOON,
   MOON_R,
-  NU0,
   SUN_R,
   TWO_PI,
   eclLon,
-  meanFromTrue,
+  moonElements,
   moonState,
-  orbitPoint,
   phaseIndex,
   planePoint,
   sunState,
@@ -29,7 +27,7 @@ import {
 import { earthFrag, earthVert, moonFrag, moonVert, sunFrag, sunVert } from "./shaders";
 
 export type ScaleMode = "real" | "enhanced";
-export type CameraPreset = "earth" | "moonview" | "top" | "side" | "sun" | "free" | "moon";
+export type CameraPreset = "earth" | "moonview" | "top" | "side" | "sun" | "free" | "moon" | "earthclose";
 
 export interface SimInfo {
   phaseIndex: number;
@@ -38,10 +36,11 @@ export interface SimInfo {
   moonDistanceKm: number;
   sunDistanceKm: number;
   illumination: number; // %
-  orbitAngle: number; // 0..360 daripada kedudukan permulaan
+  orbitAngle: number; // 0..360 longitud ekliptik Bulan (0 = arah ekuinoks vernal)
   trueAnomaly: number; // 0..360 daripada perigee
   days: number;
   timestampMs: number;
+  subsolarLon: number; // longitud Matahari tepat di atas, darjah (+T / −B)
   siderealCycles: number;
   synodicCycles: number;
   moonAge: number;
@@ -67,14 +66,23 @@ export interface ToggleState {
 
 const INCL_STEPS = 24;
 const MS_PER_DAY = 86_400_000;
-const EPOCH_MS = Date.UTC(2026, 10, 30, 15, 22, 0); // 2026-11-30 23:22:00 +08:00
 
 type LabelKey = "sun" | "earth" | "moon" | "sunarrow" | "inclAngle" | "inclEcl" | "inclMoon" | "inclNode";
 
 const ENH = { sizeMul: 7, sunDist: 3000, sunR: 70 };
-const EARTH_SPIN0 = -101.7 * DEG; // Matahari di atas 101.7°T (Malaysia) pada t = 0
+const J2000_MS = Date.UTC(2000, 0, 1, 12, 0, 0);
+
+// Masa Sidereal Greenwich (GMST) dalam radian — sudut meridian Greenwich daripada
+// arah ekuinoks vernal, bagi cap masa UTC (UT1 ≈ UTC). Formula IAU/Meeus.
+function gmstRad(ms: number): number {
+  const d = (ms - J2000_MS) / MS_PER_DAY;
+  const deg = (((280.46061837 + 360.98564736629 * d) % 360) + 360) % 360;
+  return deg * DEG;
+}
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const AXIS_Z = new THREE.Vector3(0, 0, 1);
+const AXIS_X = new THREE.Vector3(1, 0, 0);
+const nowT = () => (Date.now() - EPOCH_MS) / MS_PER_DAY; // hari sejak EPOCH_MS bagi masa sebenar sekarang
 
 export class MoonSimulator {
   private o: SimOptions;
@@ -114,10 +122,17 @@ export class MoonSimulator {
   private inclUp = true;
   private inclGeo!: { sun: THREE.BufferGeometry; tilt: THREE.BufferGeometry; arc: THREE.BufferGeometry; wedge: THREE.BufferGeometry };
   private inclDyn: THREE.Object3D[] = [];
+  private inclOrbDisc!: THREE.Mesh;
+  private inclNodeLine!: THREE.Line;
+  private nTmp = new THREE.Vector3();
+  private ndTmp = new THREE.Vector3();
+  private uETmp = new THREE.Vector3();
+  private uOTmp = new THREE.Vector3();
   private inclPts = { angle: new THREE.Vector3(), ecl: new THREE.Vector3(), orb: new THREE.Vector3(), node: new THREE.Vector3() };
 
   // keadaan simulasi
-  private t = 0; // hari relatif terhadap EPOCH_MS
+  private t = 0; // hari relatif terhadap EPOCH_MS (UTC) — dimulakan pada masa sebenar sekarang
+  private t0 = 0; // t pada permulaan sesi/reset (untuk 'tempoh simulasi')
   private playing = true;
   private dir: 1 | -1 = 1;
   private speed = 0.5; // hari / saat
@@ -141,8 +156,11 @@ export class MoonSimulator {
   private dragOffset = 0;
   private raycaster = new THREE.Raycaster();
   private orbitPlane = new THREE.Plane();
-  private P = planePoint(0, 1);
-  private Q = planePoint(Math.PI / 2, 1);
+  // bingkai orbit purata Bulan pada masa semasa: P = arah perigee, Q = +90°, N = normal satah
+  private oP = new THREE.Vector3();
+  private oQ = new THREE.Vector3();
+  private oN = new THREE.Vector3(0, 1, 0);
+  private basis = new THREE.Matrix4();
 
   // sementara
   private moonKm = new THREE.Vector3();
@@ -160,6 +178,8 @@ export class MoonSimulator {
 
   constructor(opts: SimOptions) {
     this.o = opts;
+    this.t = nowT();
+    this.t0 = this.t;
     const host = opts.host;
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
@@ -253,18 +273,22 @@ export class MoonSimulator {
     );
     this.scene.add(this.sunGlow);
 
-    // ---- garisan orbit Bulan (elips sebenar, inklinasi 5.145°) ----
+    // ---- garisan orbit purata Bulan (elips, inklinasi 5.145°) ----
+    // Dilukis dalam bingkai perifokal; orientasi (nod & perigee) dikemas kini mengikut tarikh dalam step().
+    // Bulan sebenar mengikut siri ephemeris penuh, jadi boleh menyimpang sedikit daripada elips purata ini.
     const pts: THREE.Vector3[] = [];
     for (let i = 0; i < 720; i++) {
       const nu = (i / 720) * TWO_PI;
-      const r = (MOON.a * (1 - MOON.e * MOON.e)) / (1 + MOON.e * Math.cos(nu));
-      pts.push(orbitPoint(nu, r / KM_PER_UNIT));
+      const r = (MOON.a * (1 - MOON.e * MOON.e)) / (1 + MOON.e * Math.cos(nu)) / KM_PER_UNIT;
+      pts.push(new THREE.Vector3(r * Math.cos(nu), r * Math.sin(nu), 0));
     }
     this.orbitLine = new THREE.LineLoop(
       new THREE.BufferGeometry().setFromPoints(pts),
       new THREE.LineBasicMaterial({ color: 0x7db4ff, transparent: true, opacity: 0.9 }),
     );
+    this.orbitLine.frustumCulled = false;
     this.scene.add(this.orbitLine);
+    this.computeOrbitFrame(this.t);
 
     // ---- satah ekliptik ----
     this.eclipticDisc = new THREE.Group();
@@ -317,16 +341,7 @@ export class MoonSimulator {
     // ---- paparan sudut condong orbit Bulan terhadap satah ekliptik ----
     {
       const R = MOON.a / KM_PER_UNIT;
-      const Y = new THREE.Vector3(0, 1, 0);
-      const n = new THREE.Vector3().crossVectors(orbitPoint(0, 1).clone(), orbitPoint(Math.PI / 2, 1).clone()).normalize();
-      if (n.y < 0) n.negate();
-      const inc = Math.acos(THREE.MathUtils.clamp(n.y, -1, 1));
-      this.inclDeg = inc / DEG;
-      const nd = new THREE.Vector3().crossVectors(n, Y).normalize();
-      const uE = new THREE.Vector3().crossVectors(Y, nd).normalize();
-      const uO = new THREE.Vector3().crossVectors(n, nd).normalize();
-      if (uO.dot(uE) < 0) uO.negate();
-      this.inclUp = uO.y >= 0;
+      this.inclDeg = MOON.incl / DEG;
 
       const GREEN = 0x66d9a0;
       const BLUE = 0x7db4ff;
@@ -348,13 +363,14 @@ export class MoonSimulator {
         new THREE.CircleGeometry(R, 96),
         new THREE.MeshBasicMaterial({ color: BLUE, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }),
       );
-      orbDisc.quaternion.setFromUnitVectors(AXIS_Z, n);
+      this.inclOrbDisc = orbDisc;
 
       const nodeLine = new THREE.Line(
-        new THREE.BufferGeometry().setFromPoints([nd.clone().multiplyScalar(-R * 1.2), nd.clone().multiplyScalar(R * 1.2)]),
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-R * 1.2, 0, 0), new THREE.Vector3(R * 1.2, 0, 0)]),
         new THREE.LineDashedMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, dashSize: R * 0.04, gapSize: R * 0.025 }),
       );
       nodeLine.computeLineDistances();
+      this.inclNodeLine = nodeLine;
 
       const mkBuf = (count: number) => {
         const geo = new THREE.BufferGeometry();
@@ -377,9 +393,7 @@ export class MoonSimulator {
       this.inclGroup = g;
       this.scene.add(g);
 
-      this.inclPts.ecl.copy(uE).multiplyScalar(-R);
-      this.inclPts.orb.copy(uO).multiplyScalar(-R);
-      this.inclPts.node.copy(nd).multiplyScalar(R * 1.2);
+      this.updateInclFrame();
     }
 
     // ---- label HTML ----
@@ -448,7 +462,8 @@ export class MoonSimulator {
     this.emit(true);
   }
   reset() {
-    this.t = 0;
+    this.t = nowT(); // kembali ke masa sebenar sekarang
+    this.t0 = this.t;
     this.playing = false;
     this.dir = 1;
     this.step(0);
@@ -464,7 +479,7 @@ export class MoonSimulator {
     this.emit(true);
   }
   setOrbitAngle(deg: number) {
-    this.setNu(NU0 + deg * DEG);
+    this.setLon(deg * DEG); // longitud ekliptik Bulan
     this.step(0);
     this.emit(true);
   }
@@ -489,7 +504,7 @@ export class MoonSimulator {
     const prev = this.preset;
     this.preset = p;
     this.controls.enabled = true;
-    this.controls.zoomToCursor = p !== "moon" && p !== "moonview";
+    this.controls.zoomToCursor = p !== "moon" && p !== "moonview" && p !== "earthclose";
     if (p === "earth") this.earthZoom = 1;
     this.o.onPreset(p);
     if (p === "free" && prev !== "earth" && prev !== "moon" && prev !== "moonview") return;
@@ -637,6 +652,22 @@ export class MoonSimulator {
         fov = 45;
         break;
       }
+      case "earthclose": {
+        // songsang Moon Close-up: kamera dekat Bumi di sebelah Bulan, memandang Bumi
+        const fromMoon = this.tmp.copy(this.moonU).multiplyScalar(-1).normalize();
+        const right = this.tmp2.crossVectors(fromMoon, AXIS_Y);
+        if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+        else right.normalize();
+
+        const downAngle = (this.scaleMode === "enhanced" ? -12 : -8) * DEG;
+        const dir = fromMoon.clone().applyAxisAngle(right, downAngle).normalize();
+
+        const distFromEarth = Math.max(this.earthR * 4.5, 0.5);
+        pos.copy(dir).multiplyScalar(-distFromEarth);
+        target.set(0, 0, 0);
+        fov = 45;
+        break;
+      }
       default:
         pos.set(-0.36 * D, 0.4 * D, 0.82 * D);
     }
@@ -660,11 +691,41 @@ export class MoonSimulator {
     return wrap360((eclLon(m.pos) - s.lon) / DEG);
   }
 
-  private setNu(nu: number) {
-    const Mnew = meanFromTrue(nu, MOON.e);
-    const Mcur = M0 + (TWO_PI * this.t) / MOON.sidereal;
-    const dM = wrapPi(Mnew - Mcur);
-    this.t += (dM / TWO_PI) * MOON.sidereal;
+  /** Ubah masa supaya longitud ekliptik sebenar Bulan = lon (rad). Kelajuan Bulan berubah-ubah, jadi lelaran. */
+  private setLon(lon: number) {
+    const meanRate = TWO_PI / MOON.sidereal; // rad / hari
+    for (let i = 0; i < 12; i++) {
+      const m = moonState(this.t, this.tmp2);
+      const d = wrapPi(lon - eclLon(m.pos));
+      this.t += d / meanRate;
+      if (Math.abs(d) < 1e-8) break;
+    }
+  }
+
+  /** Kira bingkai orbit purata Bulan (nod & perigee berubah mengikut tarikh) dan orientasikan elips panduan. */
+  private computeOrbitFrame(t: number) {
+    const el = moonElements(t);
+    planePoint(el.peri, 1, el.node, this.oP);
+    planePoint(el.peri + Math.PI / 2, 1, el.node, this.oQ);
+    this.oN.crossVectors(this.oP, this.oQ).normalize();
+    this.orbitLine.quaternion.setFromRotationMatrix(this.basis.makeBasis(this.oP, this.oQ, this.oN));
+  }
+
+  /** Kemas kini paparan sudut condong (satah orbit, garis nod, titik label) mengikut bingkai semasa. */
+  private updateInclFrame() {
+    const R = MOON.a / KM_PER_UNIT;
+    const n = this.nTmp.copy(this.oN);
+    if (n.y < 0) n.negate();
+    const nd = this.ndTmp.crossVectors(n, AXIS_Y).normalize();
+    const uE = this.uETmp.crossVectors(AXIS_Y, nd).normalize();
+    const uO = this.uOTmp.crossVectors(n, nd).normalize();
+    if (uO.dot(uE) < 0) uO.negate();
+    this.inclUp = uO.y >= 0;
+    this.inclOrbDisc.quaternion.setFromUnitVectors(AXIS_Z, n);
+    this.inclNodeLine.quaternion.setFromUnitVectors(AXIS_X, nd);
+    this.inclPts.ecl.copy(uE).multiplyScalar(-R);
+    this.inclPts.orb.copy(uO).multiplyScalar(-R);
+    this.inclPts.node.copy(nd).multiplyScalar(R * 1.2);
   }
 
   private frame = (now: number) => {
@@ -680,6 +741,8 @@ export class MoonSimulator {
 
   private step(dt: number) {
     const t = this.t;
+    this.computeOrbitFrame(t);
+    if (this.toggles.inclination) this.updateInclFrame();
     const ms = moonState(t, this.moonKm);
     const ss = sunState(t);
     this.moonU.copy(this.moonKm).multiplyScalar(1 / KM_PER_UNIT);
@@ -697,14 +760,17 @@ export class MoonSimulator {
     this.sunGlow.scale.setScalar(sunR * 7);
     this.sunMat.uniforms.uTime.value += dt;
 
-    // Bumi: putaran diselaraskan dengan masa t dan arah cahaya Matahari
+    // Bumi: putaran mengikut GMST sebenar bagi tarikh & masa simulasi.
+    // Paksi +x = ekuinoks vernal; meridian Greenwich (lon 0 tekstur) berada pada +x
+    // apabila rotation.y = 0, jadi rotation.y = GMST meletakkan Greenwich dengan betul
+    // terhadap Matahari (yang berada pada longitud ekliptik sebenar).
     if (this.toggles.rotateEarth) {
-      this.earthMesh.rotation.y = EARTH_SPIN0 + (TWO_PI * t) / EARTH.siderealDay;
+      this.earthMesh.rotation.y = gmstRad(EPOCH_MS + t * MS_PER_DAY);
     }
     (this.earthMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
 
     // Bulan: putaran segerak (tidal locking)
-    const spin = MOON.node + MOON.peri + ms.M + Math.PI;
+    const spin = ms.meanLon + Math.PI; // putaran seragam = longitud min Bulan; libration timbul daripada orbit sebenar
     this.moonMesh.position.copy(this.moonU);
     this.moonMesh.rotation.y = spin;
     this.miniMoon.rotation.y = spin;
@@ -755,6 +821,15 @@ export class MoonSimulator {
       if ((tw.preset === "earth" || tw.preset === "moonview") && !this.tween) this.camera.lookAt(this.controls.target);
       else this.controls.update();
     } else if (this.preset === "earth") {
+      if (moonDeltaOk && prevMoonU.lengthSq() > 0 && this.moonU.lengthSq() > 0) {
+        this.lockCur.copy(this.moonU).normalize();
+        prevMoonU.normalize();
+        this.lockQ.setFromUnitVectors(prevMoonU, this.lockCur);
+        this.camera.position.applyQuaternion(this.lockQ);
+      }
+      this.controls.update();
+    } else if (this.preset === "earthclose") {
+      // Bumi tetap di asal; kamera berputar mengelilingi Bumi mengikut arah Bulan
       if (moonDeltaOk && prevMoonU.lengthSq() > 0 && this.moonU.lengthSq() > 0) {
         this.lockCur.copy(this.moonU).normalize();
         prevMoonU.normalize();
@@ -1010,6 +1085,9 @@ export class MoonSimulator {
     const ss = sunState(this.t);
     const D = wrap360((eclLon(this.moonU) - ss.lon) / DEG);
     const ms = moonState(this.t, this.moonKm);
+    const tsMs = EPOCH_MS + this.t * MS_PER_DAY;
+    const sunRA = Math.atan2(Math.cos(EARTH.obliquity) * Math.sin(ss.lon), Math.cos(ss.lon));
+    const subsolarLon = wrap180((sunRA - gmstRad(tsMs)) / DEG);
     return {
       phaseIndex: phaseIndex(D),
       elongation: elong,
@@ -1017,12 +1095,13 @@ export class MoonSimulator {
       moonDistanceKm: ms.r,
       sunDistanceKm: ss.r,
       illumination: illum,
-      orbitAngle: wrap360((ms.nu - NU0) / DEG),
+      orbitAngle: wrap360(eclLon(this.moonU) / DEG),
       trueAnomaly: wrap360(ms.nu / DEG),
-      days: this.t,
-      timestampMs: EPOCH_MS + this.t * MS_PER_DAY,
-      siderealCycles: this.t / MOON.sidereal,
-      synodicCycles: this.t / MOON.synodic,
+      days: this.t - this.t0,
+      timestampMs: tsMs,
+      subsolarLon,
+      siderealCycles: (this.t - this.t0) / MOON.sidereal,
+      synodicCycles: (this.t - this.t0) / MOON.synodic,
       moonAge: (D / 360) * MOON.synodic,
       playing: this.playing,
       direction: this.dir,
@@ -1042,13 +1121,13 @@ export class MoonSimulator {
     return new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
   }
 
-  private planeAngle(e: PointerEvent): number | null {
+  /** Longitud ekliptik bagi titik di mana pointer menyilang satah orbit Bulan. */
+  private planeLon(e: PointerEvent): number | null {
     this.raycaster.setFromCamera(this.pointerNdc(e), this.camera);
-    const n = planePoint(0, 1).cross(planePoint(Math.PI / 2, 1)).normalize();
-    this.orbitPlane.set(n, 0);
+    this.orbitPlane.set(this.oN, 0);
     const hit = this.raycaster.ray.intersectPlane(this.orbitPlane, new THREE.Vector3());
     if (!hit) return null;
-    return Math.atan2(hit.dot(this.Q), hit.dot(this.P));
+    return eclLon(hit);
   }
 
   private nearMoon(e: PointerEvent) {
@@ -1072,24 +1151,23 @@ export class MoonSimulator {
   private onPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     if (!this.nearMoon(e)) return;
-    const u = this.planeAngle(e);
+    const u = this.planeLon(e);
     e.stopPropagation();
     e.preventDefault();
     this.dragging = true;
     this.wasPlaying = this.playing;
     this.playing = false;
     this.controls.enabled = false;
-    const ms = moonState(this.t, this.moonKm);
-    this.dragOffset = u === null ? 0 : wrapPi(MOON.peri + ms.nu - u);
+    this.dragOffset = u === null ? 0 : wrapPi(eclLon(this.moonU) - u);
     this.renderer.domElement.style.cursor = "grabbing";
     this.emit(true);
   };
 
   private onPointerMove = (e: PointerEvent) => {
     if (!this.dragging) return;
-    const u = this.planeAngle(e);
+    const u = this.planeLon(e);
     if (u === null) return;
-    this.setNu(u + this.dragOffset - MOON.peri);
+    this.setLon(u + this.dragOffset);
     this.emit(false);
   };
 
