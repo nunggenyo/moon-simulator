@@ -27,7 +27,7 @@ import {
 import { earthFrag, earthVert, moonFrag, moonVert, sunFrag, sunVert } from "./shaders";
 
 export type ScaleMode = "real" | "enhanced";
-export type CameraPreset = "earth" | "moonview" | "top" | "side" | "sun" | "free" | "moon" | "earthclose";
+export type CameraPreset = "earth" | "moonview" | "top" | "side" | "sun" | "free" | "moon" | "earthclose" | "klsky";
 
 export interface SimInfo {
   phaseIndex: number;
@@ -48,6 +48,15 @@ export interface SimInfo {
   direction: 1 | -1;
   moonrise: number | null; // cap masa (ms) Bulan terbit pada hari MYT semasa; null jika tiada pada hari itu
   moonset: number | null; // cap masa (ms) Bulan terbenam pada hari MYT semasa; null jika tiada pada hari itu
+  // kedudukan di langit Kuala Lumpur (darjah): altitud (+ di atas ufuk) & azimut (0 = Utara, 90 = Timur)
+  sunAlt: number;
+  sunAz: number;
+  moonAlt: number;
+  moonAz: number;
+  // arah pandangan kamera dalam KL Sky View
+  viewAz: number;
+  viewAlt: number;
+  viewFov: number;
 }
 
 export interface SimOptions {
@@ -71,6 +80,9 @@ const OBS_LAT = 3.139 * DEG;
 const OBS_LON_E = 101.6869; // darjah Timur
 const MYT_OFFSET_MS = 8 * 3_600_000;
 const EARTH_EQ_R_KM = 6378.137;
+const KL_EYE = 0.0002; // ketinggian mata pemerhati di atas permukaan (unit = 1000 km → 200 m)
+const SKY_NIGHT = new THREE.Color(0x02030a);
+const SKY_DAY = new THREE.Color(0x4f8fe0);
 
 const INCL_STEPS = 24;
 const ORBIT_SAMPLES = 360;
@@ -127,6 +139,31 @@ export class MoonSimulator {
   private riseSetDay = Number.NaN;
   private riseSetVal: { rise: number | null; set: number | null } = { rise: null, set: null };
   private riseTmp = new THREE.Vector3();
+
+  // KL Sky View: pandangan dari permukaan Bumi di Kuala Lumpur
+  private klYaw = 0; // azimut pandangan (rad, 0 = Utara, +Timur)
+  private klPitch = 0.3; // altitud pandangan (rad)
+  private klFov = 45;
+  private klTrack: "moon" | "sun" | "both" | null = "moon";
+  private klDrag: { x: number; y: number; id: number } | null = null;
+  private klWasActive = false;
+  private klUp = new THREE.Vector3();
+  private klEast = new THREE.Vector3();
+  private klNorth = new THREE.Vector3();
+  private klPos = new THREE.Vector3();
+  private klMoonDir = new THREE.Vector3();
+  private klSunDir = new THREE.Vector3();
+  private klDir = new THREE.Vector3();
+  private klR = new THREE.Vector3();
+  private klU = new THREE.Vector3();
+  private klBasis = new THREE.Matrix4();
+  private klMoonAlt = 0;
+  private klMoonAz = 0;
+  private klSunAlt = 0;
+  private klSunAz = 0;
+  private klGround!: THREE.Mesh;
+  private klCompass: THREE.Sprite[] = [];
+  private skyCol = new THREE.Color();
 
   private labelWrap: HTMLDivElement;
   private labels: Record<LabelKey, HTMLDivElement>;
@@ -410,6 +447,33 @@ export class MoonSimulator {
       this.updateInclFrame();
     }
 
+    // ---- KL Sky View: tanah rata & penanda arah kompas ----
+    {
+      this.klGround = new THREE.Mesh(new THREE.CircleGeometry(900_000, 64), new THREE.MeshBasicMaterial({ color: 0x0b110d, side: THREE.DoubleSide }));
+      this.klGround.frustumCulled = false;
+      this.klGround.visible = false;
+      this.scene.add(this.klGround);
+      const letters = ["U", "T", "S", "B"]; // Utara, Timur, Selatan, Barat
+      const cols = ["#ff7b7b", "#e8eefc", "#e8eefc", "#e8eefc"];
+      letters.forEach((ch, i) => {
+        const c = document.createElement("canvas");
+        c.width = c.height = 128;
+        const g = c.getContext("2d")!;
+        g.font = "bold 84px system-ui, sans-serif";
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillStyle = cols[i];
+        g.fillText(ch, 64, 70);
+        const tx = new THREE.CanvasTexture(c);
+        tx.colorSpace = THREE.SRGBColorSpace;
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tx, transparent: true, depthWrite: false }));
+        sp.visible = false;
+        sp.frustumCulled = false;
+        this.scene.add(sp);
+        this.klCompass.push(sp);
+      });
+    }
+
     // ---- label HTML ----
     this.labelWrap = document.createElement("div");
     this.labelWrap.className = "sim-labels";
@@ -549,8 +613,32 @@ export class MoonSimulator {
     this.controls.zoomToCursor = p !== "moon" && p !== "moonview" && p !== "earthclose";
     if (p === "earth") this.earthZoom = 1;
     this.o.onPreset(p);
-    if (p === "free" && prev !== "earth" && prev !== "moon" && prev !== "moonview") return;
+    if (p === "klsky") {
+      this.enterKlSky();
+      return;
+    }
+    if (p === "free" && prev !== "earth" && prev !== "moon" && prev !== "moonview" && prev !== "klsky") return;
     this.startTween(p);
+  }
+
+  /** KL Sky View: tuju kamera ke Bulan / Matahari / kedua-duanya (dijejak selagi tidak diseret). */
+  klAim(target: "moon" | "sun" | "both") {
+    if (this.preset !== "klsky") return;
+    this.klTrack = target;
+  }
+  /** KL Sky View: zum medan pandangan (f < 1 = zum masuk). */
+  klZoom(f: number) {
+    this.klFov = THREE.MathUtils.clamp(this.klFov * f, 0.3, 110);
+  }
+
+  private enterKlSky() {
+    this.tween = null;
+    this.controls.enabled = false;
+    this.klFov = 45;
+    this.updateKlBodies();
+    this.klTrack = this.klMoonAlt > -2 ? "moon" : this.klSunAlt > -2 ? "sun" : "moon";
+    this.camera.fov = this.klFov;
+    this.camera.updateProjectionMatrix();
   }
   resetView() {
     this.preset = "free";
@@ -833,6 +921,8 @@ export class MoonSimulator {
     }
     (this.earthMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
 
+    this.updateKlBodies();
+
     // Bulan: putaran segerak (tidal locking)
     const spin = ms.meanLon + Math.PI; // putaran seragam = longitud min Bulan; libration timbul daripada orbit sebenar
     this.moonMesh.position.copy(this.moonU);
@@ -861,6 +951,23 @@ export class MoonSimulator {
       ma.needsUpdate = true;
     }
 
+    // KL Sky View: sembunyikan Bumi & alat bantu angkasa, tunjukkan tanah/kompas
+    {
+      const kl = this.preset === "klsky";
+      this.earthMesh.visible = !kl;
+      this.klGround.visible = kl;
+      for (const sp of this.klCompass) sp.visible = kl;
+      this.orbitLine.visible = !kl;
+      if (kl) {
+        this.moonRing.visible = this.earthRing.visible = this.eclipticDisc.visible = false;
+        this.sunLine.visible = this.moonLine.visible = this.inclGroup.visible = false;
+      }
+      if (kl !== this.klWasActive) {
+        this.klWasActive = kl;
+        if (!kl) this.renderer.setClearColor(0x02030a, 1);
+      }
+    }
+
     // ---- kamera ----
     const sunLon = ss.lon;
     const dLon = wrapPi(sunLon - this.lastSunLon);
@@ -884,6 +991,8 @@ export class MoonSimulator {
       if (k >= 1) this.tween = null;
       if ((tw.preset === "earth" || tw.preset === "moonview") && !this.tween) this.camera.lookAt(this.controls.target);
       else this.controls.update();
+    } else if (this.preset === "klsky") {
+      this.updateKlSky();
     } else if (this.preset === "earth") {
       if (moonDeltaOk && prevMoonU.lengthSq() > 0 && this.moonU.lengthSq() > 0) {
         this.lockCur.copy(this.moonU).normalize();
@@ -997,7 +1106,7 @@ export class MoonSimulator {
       }
       const sx = (nx * 0.5 + 0.5) * w;
       const sy = (-ny * 0.5 + 0.5) * h + (off ? 0 : rad + 8);
-      this.setLabel("sun", text, sx, sy, true);
+      this.setLabel("sun", text, sx, sy, !(this.preset === "klsky" && this.klSunAlt < 0));
     }
 
     this.updateSunArrow(w, h);
@@ -1006,20 +1115,20 @@ export class MoonSimulator {
     {
       const p = this.proj(this.tmp.set(0, 0, 0));
       const rad = Math.min(this.earthR * pxPerUnit(p.depth), 400);
-      const vis = this.preset !== "earth" && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
+      const vis = this.preset !== "earth" && this.preset !== "klsky" && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
       this.setLabel("earth", "🌍 Bumi <span>Earth</span>", (p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h + rad + 6, vis);
     }
     {
       const p = this.proj(this.moonU);
       const rad = Math.min(this.moonR * pxPerUnit(p.depth), 400);
-      const vis = this.preset !== "moonview" && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
+      const vis = this.preset !== "moonview" && !(this.preset === "klsky" && this.klMoonAlt < 0) && !p.behind && Math.abs(p.x) < 1 && Math.abs(p.y) < 1;
       this.setLabel("moon", "🌙 Bulan <span>Moon</span>", (p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h + rad + 6, vis);
     }
   }
 
   private updateSunArrow(w: number, h: number) {
     const arrow = this.sunArrow3D;
-    if (!this.toggles.guides || !this.toggles.labels) {
+    if (!this.toggles.guides || !this.toggles.labels || this.preset === "klsky") {
       arrow.visible = false;
       this.setLabel("sunarrow", "", 0, 0, false);
       return;
@@ -1096,7 +1205,7 @@ export class MoonSimulator {
   }
 
   private updateInclLabels(w: number, h: number) {
-    const on = this.toggles.inclination;
+    const on = this.toggles.inclination && this.preset !== "klsky";
     const items: [LabelKey, string, THREE.Vector3, number, boolean][] = [
       ["inclAngle", `∠ ${this.inclDeg.toFixed(3)}° <span>Sudut condong orbit Bulan</span>`, this.inclPts.angle, 10, true],
       ["inclEcl", "Satah ekliptik <span>orbit Bumi–Matahari</span>", this.inclPts.ecl, this.inclUp ? -16 : 4, false],
@@ -1137,6 +1246,97 @@ export class MoonSimulator {
       r.render(this.miniScene, this.miniCam);
       r.setScissorTest(false);
     }
+  }
+
+  /**
+   * Bingkai ufuk tempatan Kuala Lumpur (atas/timur/utara) dalam koordinat scene, serta arah, altitud & azimut
+   * Matahari dan Bulan dari mata pemerhati. Bingkai khatulistiwa → scene: sama seperti Bumi (condong paksi -ε pada x).
+   */
+  private updateKlBodies() {
+    const ms = EPOCH_MS + this.t * MS_PER_DAY;
+    const a = gmstRad(ms) + OBS_LON_E * DEG; // RA zenit = masa sidereal tempatan
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const cp = Math.cos(OBS_LAT);
+    const sp = Math.sin(OBS_LAT);
+    const up = this.klUp.set(cp * ca, sp, -cp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
+    const east = this.klEast.set(-sa, 0, -ca).applyAxisAngle(AXIS_X, -EARTH.obliquity);
+    const north = this.klNorth.set(-sp * ca, cp, sp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
+    this.klPos.copy(up).multiplyScalar(this.earthR + KL_EYE);
+    this.klMoonDir.subVectors(this.moonU, this.klPos).normalize();
+    this.klSunDir.subVectors(this.sunMesh.position, this.klPos).normalize();
+    const m = this.klMoonDir;
+    const s = this.klSunDir;
+    this.klMoonAlt = Math.asin(THREE.MathUtils.clamp(m.dot(up), -1, 1)) / DEG;
+    this.klMoonAz = wrap360(Math.atan2(m.dot(east), m.dot(north)) / DEG);
+    this.klSunAlt = Math.asin(THREE.MathUtils.clamp(s.dot(up), -1, 1)) / DEG;
+    this.klSunAz = wrap360(Math.atan2(s.dot(east), s.dot(north)) / DEG);
+  }
+
+  /** Kamera diletakkan di permukaan Kuala Lumpur dan menghala mengikut azimut/altitud pandangan. */
+  private updateKlSky() {
+    const up = this.klUp;
+    const east = this.klEast;
+    const north = this.klNorth;
+    const pos = this.klPos;
+
+    if (this.klTrack) {
+      const d = this.klDir;
+      if (this.klTrack === "moon") d.copy(this.klMoonDir);
+      else if (this.klTrack === "sun") d.copy(this.klSunDir);
+      else {
+        d.copy(this.klMoonDir).add(this.klSunDir);
+        if (d.lengthSq() < 1e-6) d.copy(this.klMoonDir);
+        d.normalize();
+      }
+      // jika sasaran di bawah ufuk, hala ke arah azimutnya sedikit di atas ufuk
+      this.klPitch = Math.max(Math.asin(THREE.MathUtils.clamp(d.dot(up), -1, 1)), 2 * DEG);
+      this.klYaw = Math.atan2(d.dot(east), d.dot(north));
+    }
+    this.klPitch = THREE.MathUtils.clamp(this.klPitch, -30 * DEG, 89.5 * DEG);
+
+    const cpch = Math.cos(this.klPitch);
+    const dir = this.klDir
+      .copy(north)
+      .multiplyScalar(cpch * Math.cos(this.klYaw))
+      .addScaledVector(east, cpch * Math.sin(this.klYaw))
+      .addScaledVector(up, Math.sin(this.klPitch));
+    const r = this.klR.crossVectors(dir, up).normalize();
+    const u = this.klU.crossVectors(r, dir);
+    this.klBasis.makeBasis(r, u, this.tmp.copy(dir).negate());
+    this.camera.position.copy(pos);
+    this.camera.quaternion.setFromRotationMatrix(this.klBasis);
+    this.controls.target.copy(pos).add(dir);
+    if (Math.abs(this.camera.fov - this.klFov) > 1e-6) {
+      this.camera.fov = this.klFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // tanah rata menutup segala yang di bawah ufuk
+    this.klGround.position.copy(up).multiplyScalar(this.earthR);
+    this.klGround.quaternion.setFromUnitVectors(AXIS_Z, up);
+
+    // penanda U / T / S / B pada ufuk (saiz skrin tetap)
+    const D = 2000;
+    const size = D * 2 * Math.tan((this.klFov * DEG) / 2) * 0.04;
+    const el = 1.5 * DEG;
+    for (let i = 0; i < 4; i++) {
+      const ang = (i * Math.PI) / 2;
+      const sp = this.klCompass[i];
+      sp.position
+        .copy(north)
+        .multiplyScalar(Math.cos(ang) * Math.cos(el))
+        .addScaledVector(east, Math.sin(ang) * Math.cos(el))
+        .addScaledVector(up, Math.sin(el))
+        .multiplyScalar(D)
+        .add(pos);
+      sp.scale.set(size, size, 1);
+    }
+
+    // warna langit mengikut altitud Matahari (malam → siang)
+    const f = THREE.MathUtils.smoothstep(this.klSunAlt, -12, 8);
+    this.skyCol.copy(SKY_NIGHT).lerp(SKY_DAY, f);
+    this.renderer.setClearColor(this.skyCol, 1);
   }
 
   /** Altitud Bulan (darjah) relatif kepada ufuk terbit/terbenam (positif = di atas ufuk) bagi pemerhati di OBS_*. */
@@ -1230,6 +1430,13 @@ export class MoonSimulator {
       direction: this.dir,
       moonrise: rs.rise,
       moonset: rs.set,
+      sunAlt: this.klSunAlt,
+      sunAz: this.klSunAz,
+      moonAlt: this.klMoonAlt,
+      moonAz: this.klMoonAz,
+      viewAz: wrap360(this.klYaw / DEG),
+      viewAlt: this.klPitch / DEG,
+      viewFov: this.klFov,
     };
   }
 
@@ -1256,7 +1463,7 @@ export class MoonSimulator {
   }
 
   private nearMoon(e: PointerEvent) {
-    if (this.preset === "earth" || this.preset === "moonview") return false;
+    if (this.preset === "earth" || this.preset === "moonview" || this.preset === "klsky") return false;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const p = this.proj(this.moonU);
     if (p.behind) return false;
@@ -1275,6 +1482,15 @@ export class MoonSimulator {
 
   private onPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (this.preset === "klsky") {
+      if (this.klDrag) return;
+      this.klDrag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      this.klTrack = null; // seret = lihat sekeliling secara bebas
+      e.stopPropagation();
+      e.preventDefault();
+      this.renderer.domElement.style.cursor = "grabbing";
+      return;
+    }
     if (!this.nearMoon(e)) return;
     const u = this.planeLon(e);
     e.stopPropagation();
@@ -1289,6 +1505,15 @@ export class MoonSimulator {
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.klDrag) {
+      if (e.pointerId !== this.klDrag.id) return;
+      const k = (this.klFov * DEG) / Math.max(1, this.o.host.clientHeight); // rad per piksel
+      this.klYaw = wrapPi(this.klYaw - (e.clientX - this.klDrag.x) * k);
+      this.klPitch = THREE.MathUtils.clamp(this.klPitch + (e.clientY - this.klDrag.y) * k, -30 * DEG, 89.5 * DEG);
+      this.klDrag.x = e.clientX;
+      this.klDrag.y = e.clientY;
+      return;
+    }
     if (!this.dragging) return;
     const u = this.planeLon(e);
     if (u === null) return;
@@ -1297,6 +1522,11 @@ export class MoonSimulator {
   };
 
   private onPointerUp = () => {
+    if (this.klDrag) {
+      this.klDrag = null;
+      this.renderer.domElement.style.cursor = "";
+      return;
+    }
     if (!this.dragging) return;
     this.dragging = false;
     this.playing = this.wasPlaying;
@@ -1306,6 +1536,11 @@ export class MoonSimulator {
   };
 
   private onWheel = (e: WheelEvent) => {
+    if (this.preset === "klsky") {
+      e.preventDefault();
+      this.klZoom(Math.exp(e.deltaY * 0.0012));
+      return;
+    }
     if (this.preset !== "earth") return;
     e.preventDefault();
     this.earthZoom = THREE.MathUtils.clamp(this.earthZoom * Math.exp(e.deltaY * 0.0012), 0.2, 8);

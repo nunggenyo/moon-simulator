@@ -16,6 +16,7 @@ const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
   { id: "sun", label: "Sun View", hint: "Sistem dilihat dari arah Matahari" },
   { id: "free", label: "Free View", hint: "Kawalan kamera bebas" },
   { id: "moon", label: "Moon Close-up", hint: "Dekati Bulan dan ikut pergerakannya" },
+  { id: "klsky", label: "KL Sky View", hint: "Pandangan langit dari permukaan Bumi di Kuala Lumpur: Matahari & Bulan pada kedudukan sebenar (altitud/azimut)" },
   { id: "earthclose", label: "Earth Close-up", hint: "Dekati Bumi dari sisi Bulan dan ikut arah Bulan (songsang Moon Close-up)" },
 ];
 
@@ -61,6 +62,29 @@ function toLocalInputValue(ms: number) {
   const d = new Date(ms + MYT_OFFSET_MS); // baca komponen UTC bagi masa yang sudah dianjak ke MYT
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+const COMPASS = ["Utara", "Timur Laut", "Timur", "Tenggara", "Selatan", "Barat Daya", "Barat", "Barat Laut"];
+const compassName = (az: number) => COMPASS[Math.round((((az % 360) + 360) % 360) / 45) % 8];
+
+function SkyRow({ icon, name, alt, az }: { icon: string; name: string; alt: number; az: number }) {
+  const up = alt >= 0;
+  return (
+    <div className="flex items-baseline justify-between gap-2 py-0.5">
+      <span className="text-slate-200">
+        {icon} {name}
+      </span>
+      <span className="text-right tabular-nums">
+        <span className={up ? "text-sky-300 font-semibold" : "text-slate-500"}>
+          {fmt(alt, 1)}° {up ? "" : "(bawah ufuk)"}
+        </span>
+        <span className="text-slate-400">
+          {" "}
+          · {fmt(az, 0)}° {compassName(az)}
+        </span>
+      </span>
+    </div>
+  );
 }
 
 function Row({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -341,7 +365,38 @@ export default function App() {
           Seret = putar · Roda / cubit = zum · Klik kanan / dua jari = pan.
           {preset === "earth" && <span className="text-sky-300"> Earth View: kamera di Bumi menjejak Bulan; roda = zum.</span>}
           {preset === "moonview" && <span className="text-sky-300"> Moon View: kamera di Bulan menjejak Bumi; roda = zum.</span>}
+          {preset === "klsky" && <span className="text-sky-300"> KL Sky View: seret = lihat sekeliling; roda = zum.</span>}
         </div>
+        {preset === "klsky" && info && (
+          <div className="mt-1.5 rounded-lg bg-white/5 border border-white/10 p-2 text-[11px] leading-snug text-slate-300">
+            <div className="font-semibold text-slate-100 mb-0.5">📍 Kuala Lumpur · langit sekarang</div>
+            <SkyRow icon="☀" name="Matahari" alt={info.sunAlt} az={info.sunAz} />
+            <SkyRow icon="🌙" name="Bulan" alt={info.moonAlt} az={info.moonAz} />
+            <div className="mt-1 text-slate-400">
+              Menghadap {compassName(info.viewAz)} ({fmt(info.viewAz, 0)}°) · altitud {fmt(info.viewAlt, 0)}° · medan {fmt(info.viewFov, 1)}°
+            </div>
+            <div className="grid grid-cols-3 gap-1 mt-1.5">
+              <button className="btn" onClick={() => sim()?.klAim("moon")}>
+                🌙 Bulan
+              </button>
+              <button className="btn" onClick={() => sim()?.klAim("sun")}>
+                ☀ Matahari
+              </button>
+              <button className="btn" onClick={() => sim()?.klAim("both")}>
+                ☀+🌙
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1 mt-1">
+              <button className="btn" onClick={() => sim()?.klZoom(0.7)}>
+                ＋ Zum masuk
+              </button>
+              <button className="btn" onClick={() => sim()?.klZoom(1 / 0.7)}>
+                － Zum keluar
+              </button>
+            </div>
+            <div className="mt-1 text-[10px] text-slate-500">Gunakan Real Scale untuk saiz sudut sebenar (≈ 0.5°). Mod Enhanced membesarkan Matahari & Bulan.</div>
+          </div>
+        )}
       </section>
 
       <section>
