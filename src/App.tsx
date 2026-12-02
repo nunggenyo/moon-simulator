@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { MoonSimulator, type CameraPreset, type ScaleMode, type SimInfo, type ToggleState } from "./sim/engine";
+import { MoonSimulator, REALTIME_DPS, type CameraPreset, type ScaleMode, type SimInfo, type ToggleState } from "./sim/engine";
 import { MOON, PHASES } from "./sim/astro";
 
 const PHASE_ICON = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
-const speedFromV = (v: number) => 0.01 * Math.pow(2000, v / 100);
-const V0 = 0; // minimum: 0.01 hari/s (0.24 jam/s)
+const MAX_DPS = 20; // hari / saat
+// Skala logaritma: 0 = masa nyata (1×, paling perlahan) … 100 = 20 hari/s
+const speedFromV = (v: number) => REALTIME_DPS * Math.pow(MAX_DPS / REALTIME_DPS, v / 100);
+const V0 = 47; // ≈ 0.01 hari/s (14.4 minit/s), kelajuan lalai asal
 
 const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
   { id: "earth", label: "Earth View", hint: "Pandangan dari permukaan Bumi ke arah Bulan (roda tetikus = zum)" },
@@ -18,6 +20,16 @@ const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
 ];
 
 const fmt = (n: number, d = 1) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+/** Kelajuan simulasi (hari/saat) dalam unit yang mudah dibaca */
+function formatSpeed(dps: number) {
+  const x = dps * 86_400; // saat simulasi per saat sebenar
+  if (x < 1.05) return "Masa nyata (1×)";
+  if (x < 60) return `${fmt(x, 0)} saat/s`;
+  if (x < 3600) return `${fmt(x / 60, 1)} minit/s`;
+  if (dps < 1) return `${fmt(dps * 24, 1)} jam/s`;
+  return `${fmt(dps, 2)} hari/s`;
+}
 
 function formatDuration(days: number) {
   const sign = days < 0 ? "−" : "";
@@ -39,6 +51,11 @@ function formatDateTime(ms: number) {
     timeStyle: "medium",
   }).format(new Date(ms)) + " MYT";
 }
+
+const DATE_FMT = new Intl.DateTimeFormat("ms-MY", { timeZone: MYT, dateStyle: "medium" });
+const CLOCK_FMT = new Intl.DateTimeFormat("en-GB", { timeZone: MYT, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const formatDateMYT = (ms: number) => DATE_FMT.format(new Date(ms));
+const formatClockMYT = (ms: number | null) => (ms === null ? "—" : CLOCK_FMT.format(new Date(ms)));
 
 function toLocalInputValue(ms: number) {
   const d = new Date(ms + MYT_OFFSET_MS); // baca komponen UTC bagi masa yang sudah dianjak ke MYT
@@ -298,11 +315,11 @@ export default function App() {
           <label htmlFor="speed" className="text-slate-300 font-medium">
             Kelajuan simulasi
           </label>
-          <span className="tabular-nums text-sky-300">{speed < 1 ? `${fmt(speed * 24, 1)} jam/s` : `${fmt(speed, 2)} hari/s`}</span>
+          <span className="tabular-nums text-sky-300">{formatSpeed(speed)}</span>
         </div>
         <input id="speed" type="range" min={0} max={100} step={0.5} value={speedV} onChange={(e) => setSpeedV(parseFloat(e.target.value))} />
         <div className="flex justify-between text-[10px] text-slate-500">
-          <span>0.24 jam/s</span>
+          <span>Masa nyata (1×)</span>
           <span>20 hari/s</span>
         </div>
         {speed > 2 && <div className="text-[11px] text-amber-300/90 mt-0.5">Putaran Bumi kelihatan pantas kerana kelajuan tinggi.</div>}
@@ -400,8 +417,8 @@ export default function App() {
 
       <header className="absolute top-0 inset-x-0 p-2 sm:p-3 flex items-start justify-between gap-2 pointer-events-none">
         <div className="pointer-events-auto flex flex-col gap-2 min-w-0">
-          <div className="panel px-3 py-2 w-fit max-w-full">
-            <div className="flex items-center gap-3 flex-wrap">
+          <div className="panel px-3 py-2 w-fit max-w-full lg:absolute lg:left-1/2 lg:top-3 lg:-translate-x-1/2 lg:w-max lg:text-center">
+            <div className="flex items-center gap-3 flex-wrap lg:flex-col lg:gap-0.5 lg:flex-nowrap">
               <h1 className="text-sm sm:text-base font-bold tracking-wide leading-tight truncate">🌙 3D Moon Phase Simulator</h1>
               <span className="text-[11px] sm:text-xs font-semibold tabular-nums text-sky-300">
                 {info ? formatDateTime(info.timestampMs) : "—"}
@@ -410,7 +427,7 @@ export default function App() {
             <p className="hidden sm:block text-[11px] text-slate-400">Matahari · Bumi · Bulan — skala &amp; orbit Kepler</p>
           </div>
           <div
-            className={`panel px-3 py-2 text-[11px] leading-snug w-[calc(100vw-10.5rem)] sm:w-auto sm:max-w-md ${
+            className={`panel px-3 py-2 text-[11px] leading-snug w-[calc(100vw-10.5rem)] sm:w-auto sm:max-w-md lg:w-80 ${
               scale === "enhanced" ? "!border-amber-400/60 text-amber-100" : "text-slate-300"
             }`}
           >
@@ -458,11 +475,35 @@ export default function App() {
           <div className="text-[11px] lg:text-[12px] lg:mt-1 tabular-nums">
             <span className="text-amber-300 font-semibold">{fmt(info?.illumination ?? 0, 0)}%</span> bercahaya
           </div>
+          {info && (
+            <div className="mt-1 pt-1 border-t border-white/10 text-[10px] lg:text-[11px] leading-snug tabular-nums text-slate-300">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">
+                  <span className="lg:hidden">📅</span>
+                  <span className="hidden lg:inline">Tarikh</span>
+                </span>
+                <span className="font-semibold text-slate-100">{formatDateMYT(info.timestampMs)}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">
+                  ↑<span className="hidden lg:inline"> Terbit</span>
+                </span>
+                <span className="font-semibold text-sky-300">{formatClockMYT(info.moonrise)}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">
+                  ↓<span className="hidden lg:inline"> Terbenam</span>
+                </span>
+                <span className="font-semibold text-sky-300">{formatClockMYT(info.moonset)}</span>
+              </div>
+              <div className="hidden lg:block text-[9px] text-slate-500">Waktu Malaysia (MYT) · Kuala Lumpur</div>
+            </div>
+          )}
         </div>
       </div>
 
       <aside
-        className={`${tab === "controls" ? "block" : "hidden"} lg:block panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh] lg:left-3 lg:right-auto lg:w-80 lg:bottom-3 lg:top-[10.5rem] lg:max-h-none`}
+        className={`${tab === "controls" ? "block" : "hidden"} lg:block panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh] lg:left-3 lg:right-auto lg:w-80 lg:bottom-3 lg:top-[9rem] lg:max-h-none`}
       >
         {controls}
       </aside>
