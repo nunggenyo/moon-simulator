@@ -1,18 +1,33 @@
 import { useEffect, useRef, useState } from "react";
-import { MoonSimulator, REALTIME_DPS, type CameraPreset, type ScaleMode, type SimInfo, type ToggleState } from "./sim/engine";
+import {
+  MoonSimulator,
+  REALTIME_DPS,
+  type CameraPreset,
+  type EclipseEvent,
+  type LunarKind,
+  type ScaleMode,
+  type SimInfo,
+  type SolarKind,
+  type ToggleState,
+} from "./sim/engine";
 import { MOON, PHASES } from "./sim/astro";
 
 const PHASE_ICON = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
-const MAX_DPS = 20; // hari / saat
-// Skala logaritma: 0 = masa nyata (1×, paling perlahan) … 100 = 20 hari/s
-const speedFromV = (v: number) => REALTIME_DPS * Math.pow(MAX_DPS / REALTIME_DPS, v / 100);
-const V0 = 47; // ≈ 0.01 hari/s (14.4 minit/s), kelajuan lalai asal
+// Kelajuan sebagai gandaan masa nyata: 1×, 2×, 3× … 9×, 10×, 20× … 90×, 100×, 200× … hingga 1,000,000×
+const SPEED_STEPS: number[] = (() => {
+  const s: number[] = [];
+  for (let e = 0; e <= 5; e++) for (let m = 1; m <= 9; m++) s.push(m * 10 ** e);
+  s.push(1_000_000);
+  return s;
+})();
+const speedFromIdx = (i: number) => REALTIME_DPS * SPEED_STEPS[Math.min(Math.max(Math.round(i), 0), SPEED_STEPS.length - 1)];
+const I0 = 0; // masa nyata (1×) sebagai kelajuan lalai
 
 const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
   { id: "earth", label: "Earth View", hint: "Pandangan dari permukaan Bumi ke arah Bulan (roda tetikus = zum)" },
   { id: "moonview", label: "Moon View", hint: "Pandangan dari Bulan ke arah Bumi (songsang Earth View; roda tetikus = zum)" },
   { id: "top", label: "Top View", hint: "Orbit dilihat dari atas" },
-  { id: "side", label: "Side View", hint: "Orbit dilihat dari sisi (inklinasi 5.145°)" },
+  { id: "side", label: "Side View", hint: "Orbit dilihat dari sisi (inklinasi ≈ 5°)" },
   { id: "sun", label: "Sun View", hint: "Sistem dilihat dari arah Matahari" },
   { id: "free", label: "Free View", hint: "Kawalan kamera bebas" },
   { id: "moon", label: "Moon Close-up", hint: "Dekati Bulan dan ikut pergerakannya" },
@@ -126,7 +141,119 @@ function moonVisibility(info: SimInfo) {
   return { rise, transit, set, ...VISIBILITY[info.phaseIndex] };
 }
 
-function InfoPanel({ info, onJump }: { info: SimInfo | null; onJump: (a: number) => void }) {
+const SOLAR_TXT: Record<SolarKind, string> = {
+  none: "Tiada gerhana Matahari",
+  partial: "Gerhana Matahari sebahagian",
+  annular: "Gerhana Matahari anulus",
+  total: "Gerhana Matahari penuh",
+};
+const LUNAR_TXT: Record<LunarKind, string> = {
+  none: "Tiada gerhana Bulan",
+  penumbral: "Gerhana Bulan penumbra",
+  partial: "Gerhana Bulan sebahagian",
+  total: "Gerhana Bulan penuh",
+};
+
+interface EclipseCtl {
+  evt: EclipseEvent | null;
+  miss: boolean;
+  onFind: (kind: "solar" | "lunar", dir: 1 | -1) => void;
+  onGoMs: (ms: number) => void;
+}
+
+function EclipseCard({ info, ec }: { info: SimInfo; ec: EclipseCtl }) {
+  const e = info.eclipse;
+  const solarOn = e.solarKind !== "none";
+  const lunarOn = e.lunarKind !== "none";
+  const evt = ec.evt;
+  const evtName = evt ? (evt.kind === "solar" ? SOLAR_TXT[evt.type as SolarKind] : LUNAR_TXT[evt.type as LunarKind]) : "";
+  return (
+    <div className="mt-3 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] leading-relaxed text-slate-300">
+      <div className="font-semibold text-slate-100 mb-1">Gerhana</div>
+
+      <div className="py-0.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <span>☀️ Matahari</span>
+          <span className={`text-right font-semibold ${solarOn ? "text-amber-300" : "text-slate-500"}`}>{SOLAR_TXT[e.solarKind]}</span>
+        </div>
+        {solarOn && (
+          <div className="text-[10px] text-slate-400 text-right tabular-nums">
+            bayang Bulan menyentuh Bumi · γ = {fmt(e.solarGamma, 2)}
+            <br />
+            {e.localObsc > 0.0005
+              ? `KL: magnitud ${fmt(e.localMag, 2)} · ${fmt(e.localObsc * 100, 0)}% cakera dilitupi`
+              : e.localSunUp
+                ? "KL: tiada litupan"
+                : "KL: Matahari di bawah ufuk"}
+          </div>
+        )}
+      </div>
+
+      <div className="py-0.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <span>🌕 Bulan</span>
+          <span className={`text-right font-semibold ${lunarOn ? "text-amber-300" : "text-slate-500"}`}>{LUNAR_TXT[e.lunarKind]}</span>
+        </div>
+        {lunarOn && (
+          <div className="text-[10px] text-slate-400 text-right tabular-nums">
+            magnitud umbra {fmt(e.umbralMag, 2)} · penumbra {fmt(e.penumbralMag, 2)}
+            <br />
+            {e.moonUp ? "Bulan di atas ufuk KL" : "Bulan di bawah ufuk KL"}
+          </div>
+        )}
+      </div>
+
+      <div className="mt-2 grid grid-cols-2 gap-1.5">
+        <button className="btn !min-h-[32px] !px-1 !text-[11px]" onClick={() => ec.onFind("solar", -1)} title="Gerhana Matahari sebelumnya">
+          ◀ Gerhana Matahari
+        </button>
+        <button className="btn !min-h-[32px] !px-1 !text-[11px]" onClick={() => ec.onFind("solar", 1)} title="Gerhana Matahari seterusnya">
+          Gerhana Matahari ▶
+        </button>
+        <button className="btn !min-h-[32px] !px-1 !text-[11px]" onClick={() => ec.onFind("lunar", -1)} title="Gerhana Bulan sebelumnya">
+          ◀ Gerhana Bulan
+        </button>
+        <button className="btn !min-h-[32px] !px-1 !text-[11px]" onClick={() => ec.onFind("lunar", 1)} title="Gerhana Bulan seterusnya">
+          Gerhana Bulan ▶
+        </button>
+      </div>
+
+      {ec.miss && <p className="mt-1.5 text-[10px] text-slate-500">Tiada gerhana ditemui dalam julat carian.</p>}
+      {evt && (
+        <div className="mt-2 rounded-lg bg-black/20 border border-white/10 p-2">
+          <div className="text-[12px] font-semibold text-amber-300">{evtName}</div>
+          <div className="text-[11px] text-slate-200 tabular-nums">{formatDateTime(evt.tMs)}</div>
+          <div className="text-[10px] text-slate-400 tabular-nums">
+            {evt.kind === "solar"
+              ? `γ = ${fmt(evt.gamma, 3)}`
+              : `magnitud umbra ${fmt(evt.umbralMag, 3)} · penumbra ${fmt(evt.penumbralMag, 3)}`}
+          </div>
+          {evt.kind === "solar" ? (
+            evt.klVisible ? (
+              <div className="mt-1 text-[10px] text-slate-300">
+                Di Kuala Lumpur: litupan maksimum {fmt(evt.klObsc * 100, 0)}% (magnitud {fmt(evt.klMag, 2)}) pada {formatClockMYT(evt.klMaxMs)} MYT.
+                <button className="btn !min-h-[28px] !px-2 !text-[10px] mt-1 w-full" onClick={() => ec.onGoMs(evt.klMaxMs)}>
+                  Lompat ke puncak di KL
+                </button>
+              </div>
+            ) : (
+              <div className="mt-1 text-[10px] text-slate-500">Tidak kelihatan dari Kuala Lumpur (Matahari di bawah ufuk atau tiada litupan).</div>
+            )
+          ) : (
+            <div className="mt-1 text-[10px] text-slate-300">
+              {evt.klVisible ? "Bulan di atas ufuk Kuala Lumpur ketika maksimum." : "Bulan di bawah ufuk Kuala Lumpur ketika maksimum."}
+            </div>
+          )}
+        </div>
+      )}
+      <p className="mt-1.5 text-[10px] text-slate-500">
+        Status ialah geometri semasa simulasi (bukan ramalan rasmi). Lihat litupan dari KL dalam KL Sky View; bayang Bulan di Bumi paling jelas dalam mod Enhanced + Earth Close-up (umbra sebenar hanya ≈ 100–270 km lebar).
+      </p>
+    </div>
+  );
+}
+
+function InfoPanel({ info, onJump, ec }: { info: SimInfo | null; onJump: (a: number) => void; ec: EclipseCtl }) {
   if (!info) return null;
   const ph = PHASES[info.phaseIndex];
   const vis = moonVisibility(info);
@@ -171,6 +298,8 @@ function InfoPanel({ info, onJump }: { info: SimInfo | null; onJump: (a: number)
         <p className="mt-1 text-[10px] text-slate-500">Anggaran waktu suria tempatan (Matahari: 06:00 terbit, 12:00 tengah hari, 18:00 terbenam); berubah mengikut latitud dan musim.</p>
       </div>
 
+      <EclipseCard info={info} ec={ec} />
+
       <div className="mt-3 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] leading-relaxed text-slate-300">
         <div className="font-semibold text-slate-100 mb-1">Sidereal vs Sinodik</div>
         <div className="flex justify-between">
@@ -212,9 +341,9 @@ export default function App() {
   const simRef = useRef<MoonSimulator | null>(null);
 
   const [info, setInfo] = useState<SimInfo | null>(null);
-  const [preset, setPreset] = useState<CameraPreset>("free");
+  const [preset, setPreset] = useState<CameraPreset>("earth");
   const [scale, setScale] = useState<ScaleMode>("real");
-  const [speedV, setSpeedV] = useState(V0);
+  const [speedIdx, setSpeedIdx] = useState(I0);
   const [toggles, setToggles] = useState<ToggleState>({
     rotateEarth: true,
     terminator: true,
@@ -222,8 +351,12 @@ export default function App() {
     labels: false,
     ecliptic: false,
     inclination: false,
+    earthLines: true,
+    eclipseLines: true,
   });
   const [tab, setTab] = useState<"controls" | "info" | null>(null);
+  const [eclipseEvt, setEclipseEvt] = useState<EclipseEvent | null>(null);
+  const [eclipseMiss, setEclipseMiss] = useState(false);
   const [fs, setFs] = useState(false);
   const [webglError, setWebglError] = useState(false);
   const [toast, setToast] = useState<{ mode: ScaleMode; show: boolean } | null>(null);
@@ -262,7 +395,7 @@ export default function App() {
     };
   }, [scale]);
 
-  useEffect(() => simRef.current?.setSpeed(speedFromV(speedV)), [speedV]);
+  useEffect(() => simRef.current?.setSpeed(speedFromIdx(speedIdx)), [speedIdx]);
   useEffect(() => simRef.current?.setToggles(toggles), [toggles]);
   useEffect(() => {
     const h = () => setFs(!!document.fullscreenElement);
@@ -271,7 +404,18 @@ export default function App() {
   }, []);
 
   const sim = () => simRef.current;
-  const speed = speedFromV(speedV);
+  const ec: EclipseCtl = {
+    evt: eclipseEvt,
+    miss: eclipseMiss,
+    onFind: (kind, dir) => {
+      const ev = simRef.current?.goToEclipse(kind, dir) ?? null;
+      setEclipseEvt(ev);
+      setEclipseMiss(!ev);
+    },
+    onGoMs: (ms) => simRef.current?.setTimestamp(ms),
+  };
+  const speed = speedFromIdx(speedIdx);
+  const speedMul = SPEED_STEPS[speedIdx];
   const canFs = typeof document !== "undefined" && document.fullscreenEnabled;
   const tg = (k: keyof ToggleState) => setToggles((t) => ({ ...t, [k]: !t[k] }));
   const ph = info ? PHASES[info.phaseIndex] : PHASES[0];
@@ -331,7 +475,6 @@ export default function App() {
           <span>0° (arah ekuinoks vernal)</span>
           <span>360°</span>
         </div>
-        <div className="text-[11px] text-slate-500 mt-0.5">Atau seret Bulan terus pada paparan 3D.</div>
       </section>
 
       <section>
@@ -339,12 +482,22 @@ export default function App() {
           <label htmlFor="speed" className="text-slate-300 font-medium">
             Kelajuan simulasi
           </label>
-          <span className="tabular-nums text-sky-300">{formatSpeed(speed)}</span>
+          <span className="tabular-nums text-sky-300">
+            {speedMul.toLocaleString("en-US")}×{speedMul > 1 && <span className="text-slate-400"> · {formatSpeed(speed)}</span>}
+          </span>
         </div>
-        <input id="speed" type="range" min={0} max={100} step={0.5} value={speedV} onChange={(e) => setSpeedV(parseFloat(e.target.value))} />
+        <input
+          id="speed"
+          type="range"
+          min={0}
+          max={SPEED_STEPS.length - 1}
+          step={1}
+          value={speedIdx}
+          onChange={(e) => setSpeedIdx(parseInt(e.target.value, 10))}
+        />
         <div className="flex justify-between text-[10px] text-slate-500">
-          <span>Masa nyata (1×)</span>
-          <span>20 hari/s</span>
+          <span>1× (masa nyata)</span>
+          <span>1,000,000×</span>
         </div>
         {speed > 2 && <div className="text-[11px] text-amber-300/90 mt-0.5">Putaran Bumi kelihatan pantas kerana kelajuan tinggi.</div>}
       </section>
@@ -414,6 +567,13 @@ export default function App() {
           <button className={`btn ${toggles.labels ? "active" : ""}`} onClick={() => tg("labels")}>
             Label
           </button>
+          <button
+            className={`btn col-span-2 ${toggles.earthLines ? "active" : ""}`}
+            onClick={() => tg("earthLines")}
+            title="Khatulistiwa, Garisan Sartan & Jadi, Bulatan Artik & Antartik, meridian perdana & 180°, serta garis paksi putaran Bumi"
+          >
+            Garis Bumi & paksi putaran
+          </button>
           <button className={`btn col-span-2 ${toggles.ecliptic ? "active" : ""}`} onClick={() => tg("ecliptic")}>
             Satah ekliptik
           </button>
@@ -424,10 +584,22 @@ export default function App() {
           >
             Sudut condong orbit Bulan
           </button>
+          <button
+            className={`btn col-span-2 ${toggles.eclipseLines ? "active" : ""}`}
+            onClick={() => tg("eclipseLines")}
+            title="Paksi bayang, kon umbra/penumbra dan bintik bayang di Bumi (Matahari); gelang umbra/penumbra pada satah Bulan (Bulan). Hanya muncul semasa gerhana."
+          >
+            Garisan gerhana
+          </button>
         </div>
         {toggles.inclination && (
           <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-            Orbit Bulan condong ≈ 5.145° terhadap satah ekliptik; sudut ditunjukkan di bawah garis Bumi–Matahari. <span className="text-sky-300">Side View</span> memberi sudut paling jelas.
+            Orbit Bulan condong ≈ 5° (purata 5.145°, berubah ≈ 4.99°–5.30°) terhadap satah ekliptik; nilai semasa ditunjukkan pada label; sudut ditunjukkan di bawah garis Bumi–Matahari. <span className="text-sky-300">Side View</span> memberi sudut paling jelas.
+          </div>
+        )}
+        {toggles.eclipseLines && (
+          <div className="text-[11px] text-slate-500 mt-1 leading-snug">
+            Garisan gerhana muncul apabila gerhana berlaku: paksi bayang, kon <span className="text-amber-300">penumbra</span> &amp; <span className="text-red-400">umbra</span> (Matahari); gelang <span className="text-orange-300">penumbra</span> &amp; <span className="text-red-400">umbra</span> pada Bulan (Bulan). Guna butang gerhana untuk melompat ke gerhana seterusnya.
           </div>
         )}
       </section>
@@ -474,12 +646,17 @@ export default function App() {
         <div className="pointer-events-auto flex flex-col gap-2 min-w-0">
           <div className="panel px-3 py-2 w-fit max-w-full lg:absolute lg:left-1/2 lg:top-3 lg:-translate-x-1/2 lg:w-max lg:text-center">
             <div className="flex items-center gap-3 flex-wrap lg:flex-col lg:gap-0.5 lg:flex-nowrap">
-              <h1 className="text-sm sm:text-base font-bold tracking-wide leading-tight truncate">🌙 3D Moon Phase Simulator</h1>
-              <span className="text-[11px] sm:text-xs font-semibold tabular-nums text-sky-300">
+              <h1 className="text-base sm:text-lg font-bold tracking-wide leading-tight truncate">🌙 3D Moon Phase Simulator</h1>
+              <span className="text-xs sm:text-sm font-semibold tabular-nums text-sky-300">
                 {info ? formatDateTime(info.timestampMs) : "—"}
               </span>
+              <span className="text-xs sm:text-sm font-semibold tabular-nums text-amber-300" title="Kelajuan simulasi">
+                ⏱ {info?.direction === -1 ? "−" : ""}
+                {speedMul.toLocaleString("en-US")}×{speedMul === 1 && " (masa nyata)"}
+                {info && !info.playing && <span className="text-slate-400"> · dijeda</span>}
+              </span>
             </div>
-            <p className="hidden sm:block text-[11px] text-slate-400">Matahari · Bumi · Bulan — skala &amp; orbit Kepler</p>
+            <p className="hidden sm:block text-xs text-slate-400">Matahari · Bumi · Bulan — skala &amp; orbit Kepler</p>
           </div>
           <div
             className={`panel px-3 py-2 text-[11px] leading-snug w-[calc(100vw-10.5rem)] sm:w-auto sm:max-w-md lg:w-80 ${
@@ -564,11 +741,11 @@ export default function App() {
       </aside>
 
       <aside className="hidden lg:block panel scroll-thin overflow-y-auto absolute right-3 w-80 top-[13.6rem] bottom-3">
-        <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} />
+        <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} ec={ec} />
       </aside>
 
       <aside className={`${tab === "info" ? "block" : "hidden"} lg:hidden panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh]`}>
-        <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} />
+        <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} ec={ec} />
       </aside>
 
       <nav className="lg:hidden absolute bottom-0 inset-x-0 p-2 flex gap-1.5">

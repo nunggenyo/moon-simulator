@@ -2,12 +2,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import earthDayUrl from "../assets/earth_atmos_2048.jpg";
 import earthNightUrl from "../assets/earth_lights_2048.png";
-import earthSpecUrl from "../assets/earth_specular_2048.jpg";
 import moonUrl from "../assets/moon_1024.jpg";
 import {
   DEG,
   EARTH,
-  EARTH_R,
   EPOCH_MS,
   KM_PER_UNIT,
   MOON,
@@ -57,6 +55,7 @@ export interface SimInfo {
   viewAz: number;
   viewAlt: number;
   viewFov: number;
+  eclipse: EclipseInfo;
 }
 
 export interface SimOptions {
@@ -73,18 +72,27 @@ export interface ToggleState {
   labels: boolean;
   ecliptic: boolean;
   inclination: boolean; // sudut condong orbit Bulan terhadap satah ekliptik
+  earthLines: boolean; // garis latitud/longitud utama Bumi + garis paksi putaran
+  eclipseLines: boolean; // paksi, kon & bayang gerhana (muncul hanya semasa gerhana)
 }
 
 // Pemerhati rujukan untuk masa Bulan terbit/terbenam: Kuala Lumpur (MYT = UTC+8)
 const OBS_LAT = 3.139 * DEG;
 const OBS_LON_E = 101.6869; // darjah Timur
 const MYT_OFFSET_MS = 8 * 3_600_000;
-const EARTH_EQ_R_KM = 6378.137;
+// Elipsoid rujukan WGS-84 (Bumi sebagai spheroid oblate, bukan sfera)
+const WGS84_A_KM = 6378.137; // jejari khatulistiwa (separuh paksi major)
+const WGS84_F = 1 / 298.257223563; // kepepatan (flattening)
+const WGS84_B_KM = WGS84_A_KM * (1 - WGS84_F); // jejari kutub ≈ 6356.752 km (separuh paksi minor)
+const WGS84_E2 = WGS84_F * (2 - WGS84_F); // kuasa dua eksentrisiti pertama, e²
+const EARTH_A = WGS84_A_KM / KM_PER_UNIT; // unit scene
+const EARTH_B = WGS84_B_KM / KM_PER_UNIT;
 const KL_EYE = 0.0002; // ketinggian mata pemerhati di atas permukaan (unit = 1000 km → 200 m)
 const SKY_NIGHT = new THREE.Color(0x02030a);
 const SKY_DAY = new THREE.Color(0x4f8fe0);
 
 const INCL_STEPS = 24;
+const ECL_SEG = 64; // bilangan segmen kon bayang gerhana
 const ORBIT_SAMPLES = 360;
 const MS_PER_DAY = 86_400_000;
 
@@ -100,6 +108,247 @@ function gmstRad(ms: number): number {
   const deg = (((280.46061837 + 360.98564736629 * d) % 360) + 360) % 360;
   return deg * DEG;
 }
+
+/**
+ * Geometri elipsoid WGS-84 (unit scene, kutub sepanjang +y). Bermula daripada SphereGeometry:
+ * arah unit setiap bucu dianggap normal permukaan geodetik (UV tekstur linear dalam latitud/longitud
+ * geodetik, seperti peta equirectangular), kemudian bucu diletakkan pada titik elipsoid yang
+ * mempunyai normal itu: P = (a²nx, b²ny, a²nz) / √(a²(nx²+nz²) + b²ny²).
+ * Atribut `normal` kekal sebagai normal geodetik yang tepat.
+ */
+function makeEarthGeometry(): THREE.BufferGeometry {
+  const g = new THREE.SphereGeometry(1, 128, 96);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  const a2 = EARTH_A * EARTH_A;
+  const b2 = EARTH_B * EARTH_B;
+  for (let i = 0; i < pos.count; i++) {
+    const nx = pos.getX(i);
+    const ny = pos.getY(i);
+    const nz = pos.getZ(i);
+    const k = Math.sqrt(a2 * (nx * nx + nz * nz) + b2 * ny * ny);
+    pos.setXYZ(i, (a2 * nx) / k, (b2 * ny) / k, (a2 * nz) / k);
+  }
+  pos.needsUpdate = true;
+  g.computeBoundingSphere();
+  g.computeBoundingBox();
+  return g;
+}
+
+// ================= Gerhana =================
+const SUN_R_KM = SUN_R * KM_PER_UNIT;
+const MOON_R_KM = MOON_R * KM_PER_UNIT;
+const EARTH_MEAN_R_KM = 6371.0088;
+/** Jejari bayang Bumi dibesarkan ~1% bagi atmosfera (konvensyen gerhana Bulan; anggaran, boleh diubah). */
+const SHADOW_ENLARGE = 1.01;
+
+export type SolarKind = "none" | "partial" | "annular" | "total";
+export type LunarKind = "none" | "penumbral" | "partial" | "total";
+
+/** Keadaan gerhana pada saat simulasi semasa. */
+export interface EclipseInfo {
+  solarKind: SolarKind; // global: adakah bayang Bulan menyentuh Bumi ketika ini
+  solarGamma: number; // jarak paksi bayang dari pusat Bumi (unit jejari khatulistiwa)
+  localMag: number; // magnitud gerhana Matahari di Kuala Lumpur (nisbah garis pusat yang dilitupi)
+  localObsc: number; // peratus luas cakera Matahari yang dilitupi di KL (0..1)
+  localSunUp: boolean; // Matahari di atas ufuk KL
+  lunarKind: LunarKind;
+  umbralMag: number;
+  penumbralMag: number;
+  moonUp: boolean; // Bulan di atas ufuk KL
+}
+
+/** Hasil carian gerhana. tMs = masa gerhana maksimum (UTC). */
+export interface EclipseEvent {
+  kind: "solar" | "lunar";
+  type: SolarKind | LunarKind;
+  tMs: number;
+  gamma: number;
+  umbralMag: number; // gerhana Bulan sahaja
+  penumbralMag: number; // gerhana Bulan sahaja
+  klVisible: boolean; // solar: Matahari di atas ufuk KL ketika ada litupan; lunar: Bulan di atas ufuk ketika maksimum
+  klMaxMs: number; // solar: masa litupan maksimum di KL
+  klMag: number;
+  klObsc: number;
+}
+
+/** Luas pertindihan dua cakera berjejari r1, r2 dengan jarak pusat d. */
+function discOverlap(r1: number, r2: number, d: number): number {
+  if (d >= r1 + r2) return 0;
+  if (d <= Math.abs(r1 - r2)) {
+    const r = Math.min(r1, r2);
+    return Math.PI * r * r;
+  }
+  const cl = (x: number) => Math.min(1, Math.max(-1, x));
+  const a1 = r1 * r1 * Math.acos(cl((d * d + r1 * r1 - r2 * r2) / (2 * d * r1)));
+  const a2 = r2 * r2 * Math.acos(cl((d * d + r2 * r2 - r1 * r1) / (2 * d * r2)));
+  const k = 0.5 * Math.sqrt(Math.max(0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)));
+  return a1 + a2 - k;
+}
+
+const _oa = new THREE.Vector3();
+const _ob = new THREE.Vector3();
+const _oc = new THREE.Vector3();
+
+/**
+ * Litupan cakera Matahari (pusat S, jejari Rs) oleh sfera (pusat C, jejari Rc) seperti dilihat dari P.
+ * obsc = nisbah luas dilitupi; mag = nisbah garis pusat dilitupi (>1 apabila penuh).
+ * Persamaan sama dengan sunVisibility() dalam shader.
+ */
+function solarOcculation(P: THREE.Vector3, S: THREE.Vector3, Rs: number, C: THREE.Vector3, Rc: number) {
+  const ds = _oa.subVectors(S, P);
+  const dc = _ob.subVectors(C, P);
+  const ls = ds.length();
+  const lc = dc.length();
+  if (lc >= ls) return { obsc: 0, mag: 0 };
+  const rs = Math.asin(Math.min(Rs / ls, 1));
+  const rm = Math.asin(Math.min(Rc / lc, 1));
+  const sep = Math.atan2(_oc.crossVectors(ds, dc).length() / (ls * lc), ds.dot(dc) / (ls * lc));
+  return { obsc: discOverlap(rs, rm, sep) / (Math.PI * rs * rs), mag: Math.max(0, (rs + rm - sep) / (2 * rs)) };
+}
+
+/** Bumi, Matahari & Bulan geosentrik (km, bingkai ekliptik scene) pada hari t. */
+function bodiesKm(t: number, sun: THREE.Vector3, moon: THREE.Vector3) {
+  moonState(t, moon);
+  const ss = sunState(t);
+  sun.set(Math.cos(ss.lon), 0, -Math.sin(ss.lon)).multiplyScalar(ss.r);
+}
+
+/** Kedudukan pemerhati KL pada elipsoid (km) dan normal geodetik, dalam bingkai ekliptik scene. */
+function observerKm(ms: number, pos: THREE.Vector3, up: THREE.Vector3) {
+  const a = gmstRad(ms) + OBS_LON_E * DEG;
+  const ca = Math.cos(a);
+  const sa = Math.sin(a);
+  const cp = Math.cos(OBS_LAT);
+  const sp = Math.sin(OBS_LAT);
+  const N = WGS84_A_KM / Math.sqrt(1 - WGS84_E2 * sp * sp);
+  pos.set(N * cp * ca, N * (1 - WGS84_E2) * sp, -N * cp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
+  up.set(cp * ca, sp, -cp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
+}
+
+/**
+ * Gerhana Matahari (global) pada ketika ini: kon penumbra/umbra Bulan berbanding Bumi.
+ * Paksi = garis Matahari → Bulan. gamma = jarak paksi dari pusat Bumi / jejari khatulistiwa.
+ */
+function solarGlobal(sunKm: THREE.Vector3, moonKm: THREE.Vector3): { kind: SolarKind; g: number } {
+  const a = new THREE.Vector3().subVectors(moonKm, sunKm);
+  const D = a.length();
+  a.divideScalar(D);
+  const zE = -moonKm.dot(a); // jarak pusat Bumi melepasi Bulan sepanjang paksi
+  const perp = new THREE.Vector3().copy(moonKm).negate().addScaledVector(a, -zE);
+  const g = perp.length();
+  if (zE <= 0) return { kind: "none", g };
+  const s1 = (SUN_R_KM + MOON_R_KM) / D;
+  const s2 = (SUN_R_KM - MOON_R_KM) / D;
+  const tan1 = s1 / Math.sqrt(1 - s1 * s1); // separuh sudut kon penumbra
+  const tan2 = s2 / Math.sqrt(1 - s2 * s2); // separuh sudut kon umbra
+  const Re = EARTH_MEAN_R_KM;
+  const rp = MOON_R_KM + zE * tan1;
+  if (g >= rp + Re) return { kind: "none", g };
+  const zs = g < Re ? zE - Math.sqrt(Re * Re - g * g) : zE; // titik permukaan terdekat dengan Bulan
+  const ru = MOON_R_KM - zs * tan2; // >0 umbra (penuh), <0 antumbra (anulus)
+  if (g < Math.abs(ru) + Re) return { kind: ru > 0 ? "total" : "annular", g };
+  return { kind: "partial", g };
+}
+
+/** Gerhana Bulan: Bulan berbanding kon umbra/penumbra Bumi (geosentrik). */
+function lunarShadow(sunKm: THREE.Vector3, moonKm: THREE.Vector3): { kind: LunarKind; umb: number; pen: number; g: number } {
+  const S = sunKm.length();
+  const u = new THREE.Vector3().copy(sunKm).multiplyScalar(-1 / S); // paksi bayang (arah menjauhi Matahari)
+  const z = moonKm.dot(u);
+  const perp = new THREE.Vector3().copy(moonKm).addScaledVector(u, -z);
+  const g = perp.length();
+  if (z <= 0) return { kind: "none", umb: -1, pen: -1, g };
+  const Re = WGS84_A_KM * SHADOW_ENLARGE;
+  const s1 = (SUN_R_KM + Re) / S;
+  const s2 = (SUN_R_KM - Re) / S;
+  const ru = Re - z * (s2 / Math.sqrt(1 - s2 * s2));
+  const rp = Re + z * (s1 / Math.sqrt(1 - s1 * s1));
+  const umb = (ru + MOON_R_KM - g) / (2 * MOON_R_KM);
+  const pen = (rp + MOON_R_KM - g) / (2 * MOON_R_KM);
+  const kind: LunarKind = umb >= 1 ? "total" : umb > 0 ? "partial" : pen > 0 ? "penumbral" : "none";
+  return { kind, umb, pen, g };
+}
+
+/** Pemampatan selang [lo, hi] bagi fungsi unimodal (kaedah bahagian emas). */
+function minimizeGolden(f: (x: number) => number, lo: number, hi: number, tol: number): number {
+  const phi = (Math.sqrt(5) - 1) / 2;
+  let a = lo;
+  let b = hi;
+  let c = b - phi * (b - a);
+  let d = a + phi * (b - a);
+  let fc = f(c);
+  let fd = f(d);
+  while (b - a > tol) {
+    if (fc < fd) {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - phi * (b - a);
+      fc = f(c);
+    } else {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + phi * (b - a);
+      fd = f(d);
+    }
+  }
+  return (a + b) / 2;
+}
+
+/** Titik pada elipsoid WGS-84 (unit scene, kutub = +y, Greenwich = +x, 90°T = −z) untuk lat/lon geodetik, dinaikkan `lift` di sepanjang normal. */
+function geodeticPoint(lat: number, lon: number, lift: number): THREE.Vector3 {
+  const sp = Math.sin(lat);
+  const cp = Math.cos(lat);
+  const N = EARTH_A / Math.sqrt(1 - WGS84_E2 * sp * sp);
+  const n = new THREE.Vector3(cp * Math.cos(lon), sp, -cp * Math.sin(lon));
+  return new THREE.Vector3(N * cp * Math.cos(lon), (1 - WGS84_E2) * N * sp, -N * cp * Math.sin(lon)).addScaledVector(n, lift);
+}
+
+/**
+ * Garis rujukan Bumi (anak kepada earthMesh supaya berputar bersama permukaan): khatulistiwa, Garisan Sartan &
+ * Garisan Jadi (±ε), Bulatan Artik & Antartik (±(90° − ε)), meridian perdana & 180°; serta garis paksi putaran
+ * (kutub ke kutub, menjulur melepasi kutub) dengan kepala anak panah di Kutub Utara.
+ */
+function makeEarthLines(): THREE.Group {
+  const g = new THREE.Group();
+  const LIFT = 0.012; // > lengkung jaringan mesh (~0.002) supaya garis tidak ditenggelamkan permukaan
+  const solid = (color: number, opacity: number) => new THREE.LineBasicMaterial({ color, transparent: true, opacity });
+  const dashed = (color: number, opacity: number) => new THREE.LineDashedMaterial({ color, transparent: true, opacity, dashSize: 0.35, gapSize: 0.22 });
+  const add = (pts: THREE.Vector3[], mat: THREE.LineBasicMaterial) => {
+    const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat);
+    if (mat instanceof THREE.LineDashedMaterial) l.computeLineDistances();
+    g.add(l);
+  };
+  const parallel = (latDeg: number) => {
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 240; i++) pts.push(geodeticPoint(latDeg * DEG, (i / 240) * Math.PI * 2, LIFT));
+    return pts;
+  };
+  const meridian = (lonDeg: number) => {
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 120; i++) pts.push(geodeticPoint((-90 + (i / 120) * 180) * DEG, lonDeg * DEG, LIFT));
+    return pts;
+  };
+  const eps = EARTH.obliquity / DEG;
+  add(parallel(0), solid(0xff8a5c, 0.95)); // khatulistiwa
+  add(parallel(eps), dashed(0xffc457, 0.85)); // Garisan Sartan
+  add(parallel(-eps), dashed(0xffc457, 0.85)); // Garisan Jadi
+  add(parallel(90 - eps), dashed(0x7fd4ff, 0.85)); // Bulatan Artik
+  add(parallel(-(90 - eps)), dashed(0x7fd4ff, 0.85)); // Bulatan Antartik
+  add(meridian(0), solid(0x7dff9a, 0.95)); // meridian perdana (Greenwich)
+  add(meridian(180), dashed(0x7dff9a, 0.6)); // meridian 180°
+
+  // garis paksi putaran
+  const L = EARTH_B * 1.45;
+  const axisMat = new THREE.LineBasicMaterial({ color: 0xff4d6d });
+  g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -L, 0), new THREE.Vector3(0, L, 0)]), axisMat));
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.5, 14), new THREE.MeshBasicMaterial({ color: 0xff4d6d }));
+  head.position.set(0, L + 0.25, 0);
+  g.add(head);
+  return g;
+}
+
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const AXIS_Z = new THREE.Vector3(0, 0, 1);
 const AXIS_X = new THREE.Vector3(1, 0, 0);
@@ -127,14 +376,40 @@ export class MoonSimulator {
   private sunGlow: THREE.Sprite;
   private moonRing: THREE.LineLoop;
   private earthRing: THREE.LineLoop;
+  // paksi kutub Bumi dalam koordinat scene (+y selepas condong paksi -ε pada x)
+  private earthAxis = new THREE.Vector3(0, Math.cos(EARTH.obliquity), -Math.sin(EARTH.obliquity));
+  private ringMajor = new THREE.Vector3();
+  private ringMinor = new THREE.Vector3();
+  private ringBasis = new THREE.Matrix4();
+  private klSurf = new THREE.Vector3(); // titik permukaan elipsoid tepat di bawah pemerhati KL
+  private klSunVis = 1; // pecahan cakera Matahari yang tidak dilitupi Bulan, dilihat dari KL (untuk kecerahan langit)
+  private ecSun = new THREE.Vector3();
+  private pivotRay = new THREE.Raycaster();
+  private pivotDir = new THREE.Vector3();
+  private moonDirTmp = new THREE.Vector3();
+  private ecObs = new THREE.Vector3();
+  private ecUp = new THREE.Vector3();
   private eclipticDisc: THREE.Group;
   private sunLine: THREE.Line;
   private moonLine: THREE.Line;
+  private earthLines: THREE.Group; // graticule utama + paksi putaran (anak earthMesh)
+  // garisan gerhana (paksi, kon umbra/penumbra, gelang keratan, bintik bayang di Bumi)
+  private eclGrp!: THREE.Group;
+  private eclSolar!: { axis: THREE.Line; pen: THREE.Mesh; umb: THREE.Mesh; penRing: THREE.LineLoop; umbRing: THREE.LineLoop; dot: THREE.Mesh };
+  private eclLunar!: { axis: THREE.Line; penRing: THREE.LineLoop; umbRing: THREE.LineLoop; umbDisc: THREE.Mesh };
+  private eclA = new THREE.Vector3();
+  private eclC1 = new THREE.Vector3();
+  private eclP0 = new THREE.Vector3();
+  private eclE1 = new THREE.Vector3();
+  private eclE2 = new THREE.Vector3();
+  private subSolar: THREE.Group; // bulatan kecil di titik sub-solar (Matahari tepat di atas kepala)
+  private subLunar: THREE.Group; // bulatan kecil di titik sub-lunar (Bulan tepat di atas kepala)
   private orbitLine: THREE.LineLoop;
   // laluan orbit sebenar Bulan (disampel daripada moonState supaya Bulan sentiasa tepat pada garis)
   private orbitPosAttr!: THREE.BufferAttribute;
   private orbitBuiltT = Number.NaN;
   private orbitTmp = new THREE.Vector3();
+  private orbitGap = new THREE.Vector3();
   // cache masa terbit/terbenam Bulan bagi satu hari MYT
   private riseSetDay = Number.NaN;
   private riseSetVal: { rise: number | null; set: number | null } = { rise: null, set: null };
@@ -172,7 +447,7 @@ export class MoonSimulator {
   private sunArrow3D: THREE.Group;
   private arrowP = new THREE.Vector3();
   private arrowP2 = new THREE.Vector3();
-  // sudut condong orbit Bulan (5.145°) terhadap satah ekliptik
+  // sudut condong orbit Bulan terhadap satah ekliptik (min ≈ 5.145°, berubah ≈ 4.99°–5.30°; dikira dalam computeOrbitFrame)
   private inclGroup: THREE.Group;
   private inclDeg = 0;
   private inclUp = true;
@@ -191,9 +466,9 @@ export class MoonSimulator {
   private t0 = 0; // t pada permulaan sesi/reset (untuk 'tempoh simulasi')
   private playing = true;
   private dir: 1 | -1 = 1;
-  private speed = 0.5; // hari / saat
+  private speed = REALTIME_DPS; // hari / saat — lalai: masa nyata (1×)
   private scaleMode: ScaleMode = "real";
-  private toggles: ToggleState = { rotateEarth: true, terminator: true, guides: true, labels: true, ecliptic: true, inclination: false };
+  private toggles: ToggleState = { rotateEarth: true, terminator: true, guides: true, labels: true, ecliptic: true, inclination: false, earthLines: true, eclipseLines: true };
 
   // kamera
   private preset: CameraPreset = "free";
@@ -206,16 +481,13 @@ export class MoonSimulator {
   private lockCur = new THREE.Vector3();
   private lockQ = new THREE.Quaternion();
 
-  // seretan
-  private dragging = false;
-  private wasPlaying = false;
-  private dragOffset = 0;
-  private raycaster = new THREE.Raycaster();
-  private orbitPlane = new THREE.Plane();
   // bingkai orbit purata Bulan pada masa semasa: P = arah perigee, Q = +90°, N = normal satah
   private oP = new THREE.Vector3();
   private oQ = new THREE.Vector3();
   private oN = new THREE.Vector3(0, 1, 0);
+  private oR0 = new THREE.Vector3(); // sementara: kedudukan Bulan pada t−h, t, t+h (untuk normal satah orbit sebenar)
+  private oR1 = new THREE.Vector3();
+  private oR2 = new THREE.Vector3();
 
   // sementara
   private moonKm = new THREE.Vector3();
@@ -251,7 +523,7 @@ export class MoonSimulator {
     this.controls = new OrbitControls(this.camera, dom);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.minDistance = 1.5;
+    this.controls.minDistance = 0.03; // dikemas kini setiap bingkai mengikut pratetap dalam step()
     this.controls.maxDistance = 600_000;
     this.controls.zoomToCursor = true;
     this.controls.screenSpacePanning = true;
@@ -261,6 +533,7 @@ export class MoonSimulator {
         this.preset = "free";
         this.o.onPreset("free");
       }
+      if (this.preset === "free" && !this.tween) this.repivot();
     });
 
     // ---- tekstur ----
@@ -274,7 +547,9 @@ export class MoonSimulator {
     };
     const dayTex = load(earthDayUrl, true);
     const nightTex = load(earthNightUrl, true);
-    const specTex = load(earthSpecUrl, false);
+    // Peta specular digantikan dengan tekstur hitam 1×1 supaya tiada kilauan pantulan Matahari di lautan
+    const specTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
+    specTex.needsUpdate = true;
     const moonTex = load(moonUrl, true);
 
     // ---- Bumi ----
@@ -284,13 +559,19 @@ export class MoonSimulator {
         uNight: { value: nightTex },
         uSpec: { value: specTex },
         uSunDir: { value: new THREE.Vector3(1, 0, 0) },
+        uSunPos: { value: new THREE.Vector3(1e5, 0, 0) },
+        uSunRad: { value: SUN_R },
+        uMoonPos: { value: new THREE.Vector3(1e5, 1e5, 1e5) },
+        uMoonRad: { value: MOON_R },
       },
       vertexShader: earthVert,
       fragmentShader: earthFrag,
     });
     const earthGroup = new THREE.Group();
     earthGroup.rotation.x = -EARTH.obliquity; // paksi condong 23.44°
-    this.earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 96), this.earthMat);
+    this.earthMesh = new THREE.Mesh(makeEarthGeometry(), this.earthMat);
+    this.earthLines = makeEarthLines();
+    this.earthMesh.add(this.earthLines);
     earthGroup.add(this.earthMesh);
     this.scene.add(earthGroup);
 
@@ -301,6 +582,10 @@ export class MoonSimulator {
           uMap: { value: moonTex },
           uSunDir: { value: new THREE.Vector3(1, 0, 0) },
           uMoonCenter: { value: new THREE.Vector3() },
+          uMoonRad: { value: MOON_R },
+          uSunPos: { value: new THREE.Vector3(1e5, 0, 0) },
+          uSunRad: { value: SUN_R },
+          uEarthRad: { value: EARTH_A * SHADOW_ENLARGE },
         },
         vertexShader: moonVert,
         fragmentShader: moonFrag,
@@ -374,6 +659,18 @@ export class MoonSimulator {
     this.sunLine.frustumCulled = false;
     this.moonLine.frustumCulled = false;
     this.scene.add(this.sunLine, this.moonLine);
+
+    // ---- penanda titik sub-solar & sub-lunar di permukaan Bumi (di mana garis Bumi–Matahari/Bulan menembusi Bumi) ----
+    const mkMark = (color: number) => {
+      const g = new THREE.Group();
+      // titik: cakera kecil pada skala Bumi (jejari 0.17 unit penanda × 0.2 ≈ 34 km), sama untuk Matahari & Bulan
+      const dot = new THREE.Mesh(new THREE.CircleGeometry(0.17, 24), new THREE.MeshBasicMaterial({ color }));
+      g.add(dot);
+      this.scene.add(g);
+      return g;
+    };
+    this.subSolar = mkMark(0xffd54a);
+    this.subLunar = mkMark(0xcfe3ff);
 
     // ---- anak panah 3D "ke arah Matahari" ----
     {
@@ -474,6 +771,8 @@ export class MoonSimulator {
       });
     }
 
+    this.buildEclipseLines();
+
     // ---- label HTML ----
     this.labelWrap = document.createElement("div");
     this.labelWrap.className = "sim-labels";
@@ -504,7 +803,6 @@ export class MoonSimulator {
 
     // ---- interaksi ----
     host.addEventListener("pointerdown", this.onPointerDown, { capture: true });
-    host.addEventListener("pointermove", this.onHover);
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("pointercancel", this.onPointerUp);
@@ -521,6 +819,20 @@ export class MoonSimulator {
     this.camera.updateMatrixWorld();
     this.applyScale();
     this.step(0);
+
+    // Pandangan permulaan: Earth View (kedudukan Bulan diperlukan, jadi dikira selepas step pertama)
+    {
+      const e = this.presetDest("earth");
+      this.preset = "earth";
+      this.camera.fov = e.fov;
+      this.camera.updateProjectionMatrix();
+      this.camera.position.copy(e.pos);
+      this.controls.target.copy(e.target);
+      this.camera.lookAt(e.target);
+      this.camera.updateMatrixWorld();
+      this.o.onPreset("earth");
+      this.step(0);
+    }
     this.emit(true);
 
     this.raf = requestAnimationFrame(this.frame);
@@ -606,6 +918,27 @@ export class MoonSimulator {
     this.toggles = t;
     this.step(0);
   }
+  /**
+   * Free View: pusat putaran tidak dikunci pada Bumi. Pada permulaan setiap gerakan kamera, pivot diletakkan
+   * pada paksi pandangan semasa — pada permukaan jasad (Bumi/Bulan/Matahari) yang berada di tengah skrin,
+   * atau pada jarak pivot sedia ada jika tiada jasad di situ. Pivot berada tepat pada paksi pandangan,
+   * jadi orientasi kamera tidak berubah (tiada lompatan); gunakan seret kanan/pan untuk memilih objek yang
+   * hendak dikelilingi.
+   */
+  private repivot() {
+    const cam = this.camera;
+    cam.updateMatrixWorld();
+    const dir = cam.getWorldDirection(this.pivotDir);
+    this.pivotRay.set(cam.position, dir);
+    this.pivotRay.near = 0;
+    this.pivotRay.far = 1e7;
+    const objs = [this.earthMesh, this.moonMesh, this.sunMesh].filter((o) => o.visible);
+    const hit = this.pivotRay.intersectObjects(objs, false)[0];
+    let d = hit ? hit.distance : cam.position.distanceTo(this.controls.target);
+    d = THREE.MathUtils.clamp(d, this.controls.minDistance, this.controls.maxDistance);
+    this.controls.target.copy(cam.position).addScaledVector(dir, d);
+  }
+
   setPreset(p: CameraPreset) {
     const prev = this.preset;
     this.preset = p;
@@ -617,7 +950,13 @@ export class MoonSimulator {
       this.enterKlSky();
       return;
     }
-    if (p === "free" && prev !== "earth" && prev !== "moon" && prev !== "moonview" && prev !== "klsky") return;
+    // Free View mengekalkan kedudukan kamera semasa (tidak melompat semula ke pandangan berpusat Bumi);
+    // hanya KL Sky View yang perlu dipulihkan kerana kamera berada di pemerhati.
+    if (p === "free" && prev !== "klsky") {
+      this.tween = null;
+      this.repivot();
+      return;
+    }
     this.startTween(p);
   }
 
@@ -640,12 +979,9 @@ export class MoonSimulator {
     this.camera.fov = this.klFov;
     this.camera.updateProjectionMatrix();
   }
+  /** Kembali ke pandangan lalai (Earth View). */
   resetView() {
-    this.preset = "free";
-    this.controls.enabled = true;
-    this.controls.zoomToCursor = true;
-    this.o.onPreset("free");
-    this.startTween("free");
+    this.setPreset("earth");
   }
   async toggleFullscreen() {
     const el = document.documentElement;
@@ -659,7 +995,6 @@ export class MoonSimulator {
     this.ro.disconnect();
     const host = this.o.host;
     host.removeEventListener("pointerdown", this.onPointerDown, { capture: true });
-    host.removeEventListener("pointermove", this.onHover);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     window.removeEventListener("pointercancel", this.onPointerUp);
@@ -687,18 +1022,46 @@ export class MoonSimulator {
     return tx;
   }
 
+  /** Pekali pembesaran saiz Bumi (1 = skala sebenar). */
+  private get earthK() {
+    return this.scaleMode === "real" ? 1 : ENH.sizeMul;
+  }
+  /** Jejari khatulistiwa (separuh paksi major) dalam unit scene — jejari maksimum Bumi. */
   private get earthR() {
-    return this.scaleMode === "real" ? EARTH_R : EARTH_R * ENH.sizeMul;
+    return EARTH_A * this.earthK;
+  }
+  /** Jejari geosentrik elipsoid pada arah d (vektor unit, bingkai scene). */
+  private earthRadiusToward(d: THREE.Vector3) {
+    const c = d.dot(this.earthAxis);
+    return this.earthK / Math.sqrt((1 - c * c) / (EARTH_A * EARTH_A) + (c * c) / (EARTH_B * EARTH_B));
   }
   private get moonR() {
     return this.scaleMode === "real" ? MOON_R : MOON_R * ENH.sizeMul;
   }
 
   private applyScale() {
-    this.earthMesh.scale.setScalar(this.earthR);
+    this.earthMesh.scale.setScalar(this.earthK); // geometri sudah dalam unit sebenar (a, b)
     this.moonMesh.scale.setScalar(this.moonR);
-    this.earthRing.scale.setScalar(this.earthR * 1.012);
+    this.orientEarthRing();
     this.moonRing.scale.setScalar(this.moonR * 1.03);
+  }
+
+  /**
+   * Terminator pada elipsoid ialah elips satah (⊥ arah Matahari, melalui pusat) dengan separuh paksi
+   * a (⊥ paksi kutub) dan √(a²cos²θ + b²sin²θ), θ = sudut antara arah Matahari & paksi kutub.
+   */
+  private orientEarthRing() {
+    const s = this.sunDir;
+    const major = this.ringMajor.crossVectors(this.earthAxis, s);
+    if (major.lengthSq() < 1e-12) major.set(1, 0, 0);
+    major.normalize();
+    const minor = this.ringMinor.crossVectors(s, major);
+    this.ringBasis.makeBasis(major, minor, s);
+    this.earthRing.quaternion.setFromRotationMatrix(this.ringBasis);
+    const c = s.dot(this.earthAxis);
+    const semiMinor = Math.sqrt(EARTH_A * EARTH_A * c * c + EARTH_B * EARTH_B * (1 - c * c));
+    const m = this.earthK * 1.012;
+    this.earthRing.scale.set(EARTH_A * m, semiMinor * m, 1);
   }
 
   private resize() {
@@ -837,7 +1200,19 @@ export class MoonSimulator {
     const el = moonElements(t);
     planePoint(el.peri, 1, el.node, this.oP);
     planePoint(el.peri + Math.PI / 2, 1, el.node, this.oQ);
-    this.oN.crossVectors(this.oP, this.oQ).normalize();
+    // Normal satah orbit SEBENAR pada masa t: n = r × v (v ≈ beza terhingga berpusat bagi moonState).
+    // Inklinasi Bulan tidak tetap 5.145° — ia berayun ≈ 4.99°–5.30° akibat gangguan Matahari — jadi
+    // sudut dikira daripada kedudukan sebenar Bulan, bukan pemalar MOON.incl.
+    const h = 0.01; // hari (≈ 14.4 minit)
+    moonState(t - h, this.oR0);
+    moonState(t + h, this.oR1);
+    moonState(t, this.oR2);
+    this.oR1.sub(this.oR0); // ≈ 2h·v
+    const n = this.oN.crossVectors(this.oR2, this.oR1);
+    if (n.lengthSq() < 1e-12) n.crossVectors(this.oP, this.oQ); // sandaran
+    n.normalize();
+    if (n.y < 0) n.negate();
+    this.inclDeg = Math.acos(THREE.MathUtils.clamp(n.y, -1, 1)) / DEG;
   }
 
   /**
@@ -851,12 +1226,202 @@ export class MoonSimulator {
     const dtStep = MOON.sidereal / ORBIT_SAMPLES;
     const half = ORBIT_SAMPLES / 2;
     const v = this.orbitTmp;
+    // Laluan sebenar Bulan TIDAK tertutup selepas satu bulan sidereal (anomalistik 27.55 h, drakonik 27.21 h,
+    // serta gangguan solar), jadi sampel pertama & terakhir tidak bertemu. LineLoop yang menyambungkannya
+    // menghasilkan "takuk" (langkah) di bahagian bertentangan dengan Bulan. Jurang penutupan dikira dan
+    // diagihkan secara licin (smoothstep) pada separuh orbit di hadapan Bulan: pembetulan = 0 pada Bulan
+    // (Bulan kekal tepat di atas garis) dan penuh di sambungan.
+    const gap = this.orbitGap;
+    moonState(t + half * dtStep, v);
+    gap.copy(v);
+    moonState(t - half * dtStep, v);
+    gap.sub(v).multiplyScalar(1 / KM_PER_UNIT);
     for (let k = 0; k < ORBIT_SAMPLES; k++) {
       moonState(t + (k - half) * dtStep, v);
-      this.orbitPosAttr.setXYZ(k, v.x / KM_PER_UNIT, v.y / KM_PER_UNIT, v.z / KM_PER_UNIT);
+      const u = k / ORBIT_SAMPLES - 0.5; // −0.5 … 0.5, Bulan pada u = 0
+      const x = u <= 0 ? 0 : (u / 0.5) * (u / 0.5) * (3 - (2 * u) / 0.5);
+      this.orbitPosAttr.setXYZ(k, v.x / KM_PER_UNIT - gap.x * x, v.y / KM_PER_UNIT - gap.y * x, v.z / KM_PER_UNIT - gap.z * x);
     }
     this.orbitPosAttr.needsUpdate = true;
     this.orbitLine.geometry.computeBoundingSphere();
+  }
+
+  // ================= garisan gerhana =================
+  private buildEclipseLines() {
+    const g = new THREE.Group();
+    g.visible = false;
+    const unit: THREE.Vector3[] = [];
+    for (let i = 0; i < 96; i++) unit.push(new THREE.Vector3(Math.cos((i / 96) * TWO_PI), Math.sin((i / 96) * TWO_PI), 0));
+    const ringGeo = new THREE.BufferGeometry().setFromPoints(unit);
+    const mkRing = (color: number, opacity: number) => {
+      const r = new THREE.LineLoop(ringGeo, new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false }));
+      r.renderOrder = 998;
+      r.frustumCulled = false;
+      return r;
+    };
+    const mkAxis = (color: number) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+      const l = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.85 }));
+      l.frustumCulled = false;
+      return l;
+    };
+    const mkFrustum = (color: number, opacity: number) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array((ECL_SEG + 1) * 2 * 3), 3));
+      const idx: number[] = [];
+      for (let i = 0; i < ECL_SEG; i++) {
+        const a = i * 2;
+        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+      geo.setIndex(idx);
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
+      m.frustumCulled = false;
+      return m;
+    };
+    const dotMat = new THREE.MeshBasicMaterial({ color: 0xffd24a, side: THREE.DoubleSide });
+
+    this.eclSolar = {
+      axis: mkAxis(0xffd24a),
+      pen: mkFrustum(0xffd24a, 0.1),
+      umb: mkFrustum(0xff5a3c, 0.35),
+      penRing: mkRing(0xffd24a, 0.9),
+      umbRing: mkRing(0xff5a3c, 1),
+      dot: new THREE.Mesh(new THREE.CircleGeometry(1, 32), dotMat),
+    };
+    this.eclSolar.dot.frustumCulled = false;
+    this.eclLunar = {
+      axis: mkAxis(0xb98cff),
+      penRing: mkRing(0xff9a4a, 0.9),
+      umbRing: mkRing(0xff4d4d, 1),
+      umbDisc: new THREE.Mesh(
+        new THREE.CircleGeometry(1, 64),
+        new THREE.MeshBasicMaterial({ color: 0xff4d4d, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }),
+      ),
+    };
+    this.eclLunar.umbDisc.frustumCulled = false;
+    g.add(...Object.values(this.eclSolar), ...Object.values(this.eclLunar));
+    this.eclGrp = g;
+    this.scene.add(g);
+  }
+
+  /** Isi bucu kon (frustum) daripada bulatan (c0, r0) ke (c1, r1) berserenjang dengan paksi ax. */
+  private setFrustum(m: THREE.Mesh, c0: THREE.Vector3, r0: number, c1: THREE.Vector3, r1: number, ax: THREE.Vector3) {
+    const e1 = this.eclE1.crossVectors(ax, Math.abs(ax.y) < 0.9 ? AXIS_Y : AXIS_X).normalize();
+    const e2 = this.eclE2.crossVectors(ax, e1);
+    const pa = m.geometry.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i <= ECL_SEG; i++) {
+      const th = (i / ECL_SEG) * TWO_PI;
+      const cx = Math.cos(th);
+      const sx = Math.sin(th);
+      const dx = e1.x * cx + e2.x * sx;
+      const dy = e1.y * cx + e2.y * sx;
+      const dz = e1.z * cx + e2.z * sx;
+      pa.setXYZ(2 * i, c0.x + dx * r0, c0.y + dy * r0, c0.z + dz * r0);
+      pa.setXYZ(2 * i + 1, c1.x + dx * r1, c1.y + dy * r1, c1.z + dz * r1);
+    }
+    pa.needsUpdate = true;
+  }
+
+  private placeRing(ring: THREE.Object3D, center: THREE.Vector3, normal: THREE.Vector3, r: number) {
+    ring.position.copy(center);
+    ring.quaternion.setFromUnitVectors(AXIS_Z, normal);
+    ring.scale.set(r, r, 1);
+  }
+
+  /**
+   * Garisan gerhana. Jenis gerhana ditentukan daripada geometri sebenar (solarGlobal / lunarShadow),
+   * manakala bentuk yang dilukis menggunakan kedudukan & saiz yang dipaparkan (sama seperti shader),
+   * supaya garisan sepadan dengan bayang yang kelihatan pada mod Real dan Enhanced.
+   */
+  private updateEclipseLines(sunDistKm: number) {
+    const on = this.toggles.eclipseLines && this.preset !== "klsky";
+    let solarK: SolarKind = "none";
+    let lunarK: LunarKind = "none";
+    if (on) {
+      const mk = this.moonKm;
+      if (Math.abs(Math.asin(mk.y / mk.length())) / DEG < 1.9) {
+        const sunKm = this.ecSun.copy(this.sunDir).multiplyScalar(sunDistKm);
+        solarK = solarGlobal(sunKm, mk).kind;
+        lunarK = lunarShadow(sunKm, mk).kind;
+      }
+    }
+    const S = this.eclSolar;
+    const L = this.eclLunar;
+    for (const o of Object.values(S)) o.visible = solarK !== "none";
+    for (const o of Object.values(L)) o.visible = lunarK !== "none";
+    this.eclGrp.visible = solarK !== "none" || lunarK !== "none";
+    if (!this.eclGrp.visible) return;
+
+    if (solarK !== "none") {
+      const sunPos = this.sunMesh.position;
+      const Rs = this.sunMesh.scale.x;
+      const C = this.moonU;
+      const Rm = this.moonR;
+      const Re = this.earthR;
+      const a = this.eclA.subVectors(C, sunPos);
+      const D = a.length();
+      a.divideScalar(D); // paksi bayang: Matahari → Bulan → Bumi
+      const zE = -C.dot(a); // jarak pusat Bumi melepasi Bulan sepanjang paksi
+      const s1 = (Rs + Rm) / D;
+      const s2 = (Rs - Rm) / D;
+      const tan1 = s1 / Math.sqrt(1 - s1 * s1); // separuh sudut penumbra
+      const tan2 = s2 / Math.sqrt(1 - s2 * s2); // separuh sudut umbra
+      const Lend = Math.max(zE, 0) + Re * 1.5;
+      const col = solarK === "total" ? 0xff5a3c : solarK === "annular" ? 0xffa24d : 0xffd24a;
+      (S.axis.material as THREE.LineBasicMaterial).color.setHex(col);
+      (S.umb.material as THREE.MeshBasicMaterial).color.setHex(solarK === "annular" ? 0xffa24d : 0xff5a3c);
+      (S.umbRing.material as THREE.LineBasicMaterial).color.setHex(col);
+      (S.dot.material as THREE.MeshBasicMaterial).color.setHex(col);
+
+      // 1) paksi bayang
+      const ap = S.axis.geometry.attributes.position as THREE.BufferAttribute;
+      const end = this.eclC1.copy(C).addScaledVector(a, Lend);
+      ap.setXYZ(0, sunPos.x, sunPos.y, sunPos.z);
+      ap.setXYZ(1, end.x, end.y, end.z);
+      ap.needsUpdate = true;
+
+      // 2) kon penumbra (melebar) & umbra (menirus; berhenti di puncak jika sebelum Bumi → antumbra)
+      this.setFrustum(S.pen, C, Rm, end, Rm + Lend * tan1, a);
+      const Lu = tan2 > 0 ? Math.min(Lend, Rm / tan2) : Lend;
+      const endU = this.eclP0.copy(C).addScaledVector(a, Lu);
+      this.setFrustum(S.umb, C, Rm, endU, Math.max(0, Rm - Lu * tan2), a);
+
+      // 3) keratan bayang pada satah pusat Bumi + bintik bayang di permukaan Bumi
+      const P0 = this.eclP0.copy(C).addScaledVector(a, zE);
+      this.placeRing(S.penRing, P0, a, Math.max(Rm + zE * tan1, 1e-4));
+      this.placeRing(S.umbRing, P0, a, Math.max(Math.abs(Rm - zE * tan2), 1e-4));
+      const g = P0.length(); // jarak paksi dari pusat Bumi
+      if (g < Re) {
+        const sHit = zE - Math.sqrt(Re * Re - g * g); // titik permukaan terdekat dengan Bulan
+        const hit = this.eclC1.copy(C).addScaledVector(a, sHit - Re * 0.003);
+        const r = solarK === "partial" ? Re * 0.012 : Math.max(Math.abs(Rm - sHit * tan2), Re * 0.012);
+        this.placeRing(S.dot, hit, a, r);
+      } else {
+        S.dot.visible = false;
+      }
+    }
+
+    if (lunarK !== "none") {
+      const u = this.eclA.copy(this.sunDir).negate(); // paksi bayang Bumi (menjauhi Matahari)
+      const Sd = this.sunMesh.position.length();
+      const Rs = this.sunMesh.scale.x;
+      const Re = this.earthR * SHADOW_ENLARGE;
+      const z = this.moonU.dot(u);
+      const s1 = (Rs + Re) / Sd;
+      const s2 = (Rs - Re) / Sd;
+      const ru = Math.max(Re - z * (s2 / Math.sqrt(1 - s2 * s2)), 1e-4);
+      const rp = Math.max(Re + z * (s1 / Math.sqrt(1 - s1 * s1)), 1e-4);
+      const center = this.eclP0.copy(u).multiplyScalar(z);
+      const ap = L.axis.geometry.attributes.position as THREE.BufferAttribute;
+      const tip = this.eclC1.copy(u).multiplyScalar(Math.max(z, 0) * 1.3 + Re);
+      ap.setXYZ(0, 0, 0, 0);
+      ap.setXYZ(1, tip.x, tip.y, tip.z);
+      ap.needsUpdate = true;
+      this.placeRing(L.penRing, center, u, rp);
+      this.placeRing(L.umbRing, center, u, ru);
+      this.placeRing(L.umbDisc, center, u, ru);
+    }
   }
 
   /** Kemas kini paparan sudut condong (satah orbit, garis nod, titik label) mengikut bingkai semasa. */
@@ -884,7 +1449,7 @@ export class MoonSimulator {
     this.last = now;
     // Pada kelajuan masa nyata (1×) ikut jam dinding sepenuhnya walaupun bingkai terlewat (cth. tab di latar belakang)
     const adv = this.speed <= REALTIME_DPS * 1.001 ? raw : dt;
-    if (this.playing && !this.dragging) this.t += this.dir * this.speed * adv;
+    if (this.playing) this.t += this.dir * this.speed * adv;
     this.step(dt);
     this.render();
     if (now - this.lastEmit > 80) this.emit(false);
@@ -920,6 +1485,11 @@ export class MoonSimulator {
       this.earthMesh.rotation.y = gmstRad(EPOCH_MS + t * MS_PER_DAY);
     }
     (this.earthMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
+    // gerhana Matahari: Bulan sebagai penghalang cahaya Matahari di permukaan Bumi (geometri yang dipaparkan)
+    (this.earthMat.uniforms.uSunPos.value as THREE.Vector3).copy(this.sunMesh.position);
+    this.earthMat.uniforms.uSunRad.value = sunR;
+    (this.earthMat.uniforms.uMoonPos.value as THREE.Vector3).copy(this.moonU);
+    this.earthMat.uniforms.uMoonRad.value = this.moonR;
 
     this.updateKlBodies();
 
@@ -931,12 +1501,16 @@ export class MoonSimulator {
     for (const m of [this.moonMat, this.miniMat]) {
       (m.uniforms.uSunDir.value as THREE.Vector3).copy(this.toSun);
       (m.uniforms.uMoonCenter.value as THREE.Vector3).copy(this.moonU);
+      m.uniforms.uMoonRad.value = this.moonR;
+      (m.uniforms.uSunPos.value as THREE.Vector3).copy(this.sunMesh.position);
+      m.uniforms.uSunRad.value = sunR;
+      m.uniforms.uEarthRad.value = this.earthR * SHADOW_ENLARGE; // gerhana Bulan: bayang Bumi
     }
 
     // garis bantu
     this.moonRing.position.copy(this.moonU);
     this.moonRing.quaternion.setFromUnitVectors(AXIS_Z, this.toSun);
-    this.earthRing.quaternion.setFromUnitVectors(AXIS_Z, this.sunDir);
+    this.orientEarthRing();
     this.moonRing.visible = this.earthRing.visible = this.toggles.terminator;
     this.eclipticDisc.visible = this.toggles.ecliptic;
     this.inclGroup.visible = this.toggles.inclination;
@@ -951,6 +1525,14 @@ export class MoonSimulator {
       ma.needsUpdate = true;
     }
 
+    // penanda titik sub-solar & sub-lunar (mengikut togol "Garis panduan"); bertindih apabila Bulan Baru
+    this.earthLines.visible = this.toggles.earthLines;
+    this.subSolar.visible = this.subLunar.visible = this.toggles.guides;
+    if (this.toggles.guides) {
+      this.placeSurfaceMark(this.subSolar, this.sunDir, 0.2, 0.01);
+      this.placeSurfaceMark(this.subLunar, this.moonDirTmp.copy(this.moonU).normalize(), 0.2, 0.02);
+    }
+
     // KL Sky View: sembunyikan Bumi & alat bantu angkasa, tunjukkan tanah/kompas
     {
       const kl = this.preset === "klsky";
@@ -961,12 +1543,15 @@ export class MoonSimulator {
       if (kl) {
         this.moonRing.visible = this.earthRing.visible = this.eclipticDisc.visible = false;
         this.sunLine.visible = this.moonLine.visible = this.inclGroup.visible = false;
+        this.subSolar.visible = this.subLunar.visible = false;
       }
       if (kl !== this.klWasActive) {
         this.klWasActive = kl;
         if (!kl) this.renderer.setClearColor(0x02030a, 1);
       }
     }
+
+    this.updateEclipseLines(ss.r);
 
     // ---- kamera ----
     const sunLon = ss.lon;
@@ -977,6 +1562,15 @@ export class MoonSimulator {
     const md = moonDeltaOk ? moonDelta.clone() : new THREE.Vector3();
     const prevMoonU = this.lockPrev.copy(this.lastMoonU);
     this.lastMoonU.copy(this.moonU);
+
+    // Had zum masuk mengikut pivot: pratetap berpusat jasad tidak boleh menembusi permukaannya; Free View
+    // (pivot pada permukaan/paksi pandangan) boleh menghampiri sehingga ≈ 30 km (had satah dekat kamera ialah 10 km)
+    this.controls.minDistance =
+      this.preset === "earth" || this.preset === "earthclose"
+        ? this.earthR * 1.02
+        : this.preset === "moon" || this.preset === "moonview"
+          ? this.moonR * 1.05
+          : 0.03;
 
     if (this.tween) {
       const tw = this.tween;
@@ -1010,7 +1604,9 @@ export class MoonSimulator {
         this.camera.position.applyQuaternion(this.lockQ);
       }
       this.controls.update();
-    } else if (this.preset === "moonview") {
+    } else if (this.preset === "moonview" || this.preset === "moon") {
+      // Kamera mengikut Bulan dan berputar mengelilinginya mengikut arah Bumi→Bulan (simetri dengan Earth Close-up):
+      // pada Moon Close-up kamera kekal di sisi Bumi sehingga Bulan sentiasa dilihat dari Bumi
       const oldMoon = this.tmp.copy(this.moonU).sub(md);
       const relCam = this.camera.position.clone().sub(oldMoon);
       const relTgt = this.controls.target.clone().sub(oldMoon);
@@ -1028,9 +1624,6 @@ export class MoonSimulator {
       if (this.preset === "sun") {
         this.camera.position.applyAxisAngle(AXIS_Y, dLon);
         this.controls.target.applyAxisAngle(AXIS_Y, dLon);
-      } else if (this.preset === "moon") {
-        this.camera.position.add(md);
-        this.controls.target.add(md);
       }
       this.controls.update();
     }
@@ -1140,7 +1733,7 @@ export class MoonSimulator {
     const len = lenPx * unitPerPx;
     const gap = 6 * unitPerPx;
 
-    const startD = this.earthR + gap;
+    const startD = this.earthRadiusToward(this.sunDir) + gap;
     arrow.position.copy(this.sunDir).multiplyScalar(startD);
     arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.sunDir);
     arrow.scale.setScalar(len);
@@ -1262,7 +1855,14 @@ export class MoonSimulator {
     const up = this.klUp.set(cp * ca, sp, -cp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
     const east = this.klEast.set(-sa, 0, -ca).applyAxisAngle(AXIS_X, -EARTH.obliquity);
     const north = this.klNorth.set(-sp * ca, cp, sp * sa).applyAxisAngle(AXIS_X, -EARTH.obliquity);
-    this.klPos.copy(up).multiplyScalar(this.earthR + KL_EYE);
+    // Kedudukan pemerhati pada elipsoid WGS-84 (latitud geodetik OBS_LAT, tinggi permukaan 0):
+    // N = a/√(1 − e²sin²φ); ρ = N cosφ; z = N(1 − e²) sinφ. `up` ialah normal geodetik (bukan arah radial).
+    const N = EARTH_A / Math.sqrt(1 - WGS84_E2 * sp * sp);
+    this.klSurf
+      .set(N * cp * ca, N * (1 - WGS84_E2) * sp, -N * cp * sa)
+      .applyAxisAngle(AXIS_X, -EARTH.obliquity)
+      .multiplyScalar(this.earthK);
+    this.klPos.copy(this.klSurf).addScaledVector(up, KL_EYE);
     this.klMoonDir.subVectors(this.moonU, this.klPos).normalize();
     this.klSunDir.subVectors(this.sunMesh.position, this.klPos).normalize();
     const m = this.klMoonDir;
@@ -1271,6 +1871,8 @@ export class MoonSimulator {
     this.klMoonAz = wrap360(Math.atan2(m.dot(east), m.dot(north)) / DEG);
     this.klSunAlt = Math.asin(THREE.MathUtils.clamp(s.dot(up), -1, 1)) / DEG;
     this.klSunAz = wrap360(Math.atan2(s.dot(east), s.dot(north)) / DEG);
+    // litupan Matahari oleh Bulan dilihat dari KL (geometri yang dipaparkan) → langit menggelap ketika gerhana
+    this.klSunVis = 1 - solarOcculation(this.klPos, this.sunMesh.position, this.sunMesh.scale.x, this.moonU, this.moonR).obsc;
   }
 
   /** Kamera diletakkan di permukaan Kuala Lumpur dan menghala mengikut azimut/altitud pandangan. */
@@ -1313,7 +1915,7 @@ export class MoonSimulator {
     }
 
     // tanah rata menutup segala yang di bawah ufuk
-    this.klGround.position.copy(up).multiplyScalar(this.earthR);
+    this.klGround.position.copy(this.klSurf); // satah tangen pada titik permukaan pemerhati
     this.klGround.quaternion.setFromUnitVectors(AXIS_Z, up);
 
     // penanda U / T / S / B pada ufuk (saiz skrin tetap)
@@ -1334,32 +1936,45 @@ export class MoonSimulator {
     }
 
     // warna langit mengikut altitud Matahari (malam → siang)
-    const f = THREE.MathUtils.smoothstep(this.klSunAlt, -12, 8);
+    const f = THREE.MathUtils.smoothstep(this.klSunAlt, -12, 8) * THREE.MathUtils.smoothstep(this.klSunVis, 0, 0.3);
     this.skyCol.copy(SKY_NIGHT).lerp(SKY_DAY, f);
     this.renderer.setClearColor(this.skyCol, 1);
   }
 
-  /** Altitud Bulan (darjah) relatif kepada ufuk terbit/terbenam (positif = di atas ufuk) bagi pemerhati di OBS_*. */
+  /**
+   * Altitud topocentric pusat Bulan (darjah) relatif kepada ufuk terbit/terbenam (positif = di atas ufuk)
+   * bagi pemerhati di OBS_*. Pemerhati diletakkan pada elipsoid WGS-84 dan ufuk ditakrif oleh normal
+   * geodetik; paralaks terkandung secara langsung dalam vektor topocentric.
+   */
   private moonAltAboveHorizon(ms: number): number {
     const v = this.riseTmp;
-    moonState((ms - EPOCH_MS) / MS_PER_DAY, v); // kedudukan geosentrik (km), bingkai ekliptik: x = ekuinoks vernal, y = utara, -z = longitud 90°
-    const r = v.length();
+    moonState((ms - EPOCH_MS) / MS_PER_DAY, v); // geosentrik (km), bingkai ekliptik: x = ekuinoks vernal, y = utara, -z = longitud 90°
     const xe = v.x;
     const ye = -v.z;
     const ze = v.y;
     const ce = Math.cos(EARTH.obliquity);
     const se = Math.sin(EARTH.obliquity);
+    // → bingkai khatulistiwa
     const X = xe;
     const Y = ye * ce - ze * se;
     const Z = ye * se + ze * ce;
-    const ra = Math.atan2(Y, X);
-    const dec = Math.asin(Z / r);
-    const H = gmstRad(ms) + OBS_LON_E * DEG - ra;
-    const sinAlt = Math.sin(OBS_LAT) * Math.sin(dec) + Math.cos(OBS_LAT) * Math.cos(dec) * Math.cos(H);
+
+    const lst = gmstRad(ms) + OBS_LON_E * DEG; // masa sidereal tempatan
+    const cl = Math.cos(lst);
+    const sl = Math.sin(lst);
+    const cp = Math.cos(OBS_LAT);
+    const sp = Math.sin(OBS_LAT);
+    const N = WGS84_A_KM / Math.sqrt(1 - WGS84_E2 * sp * sp);
+    const tx = X - N * cp * cl;
+    const ty = Y - N * cp * sl;
+    const tz = Z - N * (1 - WGS84_E2) * sp;
+    const d = Math.hypot(tx, ty, tz);
+
+    const sinAlt = (tx * cp * cl + ty * cp * sl + tz * sp) / d; // proj. pada normal geodetik
     const alt = Math.asin(THREE.MathUtils.clamp(sinAlt, -1, 1)) / DEG;
-    const parallax = Math.asin(EARTH_EQ_R_KM / r) / DEG;
-    const h0 = 0.7275 * parallax - 0.5667; // piawai: bahagian atas cakera + biasan atmosfera + paralaks
-    return alt - h0;
+    const semiDiameter = Math.asin(THREE.MathUtils.clamp((MOON_R * KM_PER_UNIT) / d, -1, 1)) / DEG;
+    // piawai: bahagian atas cakera menyentuh ufuk + biasan atmosfera 34′ → pusat berada pada −(0.5667° + semi-diameter)
+    return alt + 0.5667 + semiDiameter;
   }
 
   /** Masa Bulan terbit & terbenam dalam hari MYT (00:00–24:00) yang bermula pada dayStartMs. */
@@ -1437,7 +2052,150 @@ export class MoonSimulator {
       viewAz: wrap360(this.klYaw / DEG),
       viewAlt: this.klPitch / DEG,
       viewFov: this.klFov,
+      eclipse: this.computeEclipseInfo(ss.r),
     };
+  }
+
+  /**
+   * Letak penanda pada titik elipsoid yang normal geodetiknya menghala ke arah `dir` (vektor unit, bingkai scene):
+   * P = (a²·n⊥ + b²·c·p) / √(a²|n⊥|² + b²c²), dengan p = paksi kutub, c = n·p, n⊥ = n − c·p.
+   * Titik ini ialah tempat Matahari/Bulan berada tepat di atas kepala.
+   */
+  private placeSurfaceMark(mark: THREE.Group, dir: THREE.Vector3, radius: number, lift: number) {
+    const p = this.earthAxis;
+    const c = dir.dot(p);
+    const perp = this.tmp.copy(dir).addScaledVector(p, -c);
+    const a2 = EARTH_A * EARTH_A;
+    const b2 = EARTH_B * EARTH_B;
+    const den = Math.sqrt(a2 * perp.lengthSq() + b2 * c * c);
+    mark.position
+      .copy(perp)
+      .multiplyScalar(a2 / den)
+      .addScaledVector(p, (b2 * c) / den)
+      .multiplyScalar(this.earthK)
+      .addScaledVector(dir, lift * this.earthK); // sedikit di atas permukaan supaya tidak berkelip dengan tekstur
+    mark.quaternion.setFromUnitVectors(AXIS_Z, dir);
+    // saiz tetap pada skala Bumi: jejari (unit 1000 km) ditolak oleh pembesaran Bumi (mod Enhanced) sahaja
+    mark.scale.setScalar(radius * this.earthK);
+  }
+
+  /** Keadaan gerhana Matahari & Bulan pada masa semasa (geometri sebenar, tidak bergantung pada skala paparan). */
+  private computeEclipseInfo(sunDistKm: number): EclipseInfo {
+    const sunKm = this.ecSun.copy(this.sunDir).multiplyScalar(sunDistKm);
+    const moonKm = this.moonKm;
+    const sg = solarGlobal(sunKm, moonKm);
+    const ls = lunarShadow(sunKm, moonKm);
+    const ms = EPOCH_MS + this.t * MS_PER_DAY;
+    observerKm(ms, this.ecObs, this.ecUp);
+    const occ = solarOcculation(this.ecObs, sunKm, SUN_R_KM, moonKm, MOON_R_KM);
+    const toSun = this.tmp.subVectors(sunKm, this.ecObs);
+    const sunUp = toSun.dot(this.ecUp) > 0;
+    return {
+      solarKind: sg.kind,
+      solarGamma: sg.g / WGS84_A_KM,
+      localMag: sunUp ? occ.mag : 0,
+      localObsc: sunUp ? occ.obsc : 0,
+      localSunUp: sunUp,
+      lunarKind: ls.kind,
+      umbralMag: ls.umb,
+      penumbralMag: ls.pen,
+      moonUp: this.klMoonAlt > 0,
+    };
+  }
+
+  /**
+   * Cari gerhana Matahari/Bulan seterusnya (dir = 1) atau sebelumnya (dir = −1) daripada masa semasa.
+   * Setiap Bulan Baru (solar) / Bulan Purnama (lunar) disemak: jika latitud ekliptik Bulan terlalu tinggi
+   * ia dilangkau; jika tidak, masa jarak paksi bayang terdekat dicari dan dikelaskan dengan geometri kon.
+   */
+  findEclipse(kind: "solar" | "lunar", dir: 1 | -1): EclipseEvent | null {
+    const D0 = kind === "solar" ? 0 : 180;
+    const sun = new THREE.Vector3();
+    const moon = new THREE.Vector3();
+    const elong = (t: number) => {
+      moonState(t, moon);
+      return wrap360((eclLon(moon) - sunState(t).lon) / DEG);
+    };
+    const gAt = (t: number) => {
+      bodiesKm(t, sun, moon);
+      return kind === "solar" ? solarGlobal(sun, moon).g : lunarShadow(sun, moon).g;
+    };
+    const fromT = this.t;
+    const start = elong(fromT);
+    const delta = dir === 1 ? wrap360(D0 - start) : wrap360(start - D0);
+    let tc = fromT + dir * (delta / 360) * MOON.synodic;
+    const rate = 360 / MOON.synodic; // darjah / hari (purata)
+    for (let n = 0; n < 90; n++, tc += dir * MOON.synodic) {
+      for (let i = 0; i < 14; i++) {
+        const d = wrap180(D0 - elong(tc));
+        tc += d / rate;
+        if (Math.abs(d) < 1e-6) break;
+      }
+      moonState(tc, moon);
+      if (Math.abs(Math.asin(moon.y / moon.length()) / DEG) > 1.9) continue; // terlalu jauh dari satah ekliptik
+      const tg = minimizeGolden(gAt, tc - 0.3, tc + 0.3, 1e-6);
+      if (dir * (tg - fromT) <= 1e-3) continue; // gerhana yang sama dengan masa semasa
+      bodiesKm(tg, sun, moon);
+      const ev: EclipseEvent = {
+        kind,
+        type: "none",
+        tMs: EPOCH_MS + tg * MS_PER_DAY,
+        gamma: 0,
+        umbralMag: 0,
+        penumbralMag: 0,
+        klVisible: false,
+        klMaxMs: EPOCH_MS + tg * MS_PER_DAY,
+        klMag: 0,
+        klObsc: 0,
+      };
+      if (kind === "solar") {
+        const sg = solarGlobal(sun, moon);
+        if (sg.kind === "none") continue;
+        ev.type = sg.kind;
+        ev.gamma = sg.g / WGS84_A_KM;
+        // litupan maksimum di KL (Matahari di atas ufuk sahaja) dalam ±0.3 hari
+        const obs = new THREE.Vector3();
+        const up = new THREE.Vector3();
+        const toS = new THREE.Vector3();
+        for (let k = -0.3; k <= 0.3; k += 1 / 480) {
+          const t = tg + k;
+          bodiesKm(t, sun, moon);
+          const ms = EPOCH_MS + t * MS_PER_DAY;
+          observerKm(ms, obs, up);
+          if (toS.subVectors(sun, obs).dot(up) <= 0) continue;
+          const o = solarOcculation(obs, sun, SUN_R_KM, moon, MOON_R_KM);
+          if (o.obsc > ev.klObsc) {
+            ev.klObsc = o.obsc;
+            ev.klMag = o.mag;
+            ev.klMaxMs = ms;
+          }
+        }
+        ev.klVisible = ev.klObsc > 0;
+      } else {
+        const lsh = lunarShadow(sun, moon);
+        if (lsh.kind === "none") continue;
+        ev.type = lsh.kind;
+        ev.gamma = lsh.g / WGS84_A_KM;
+        ev.umbralMag = lsh.umb;
+        ev.penumbralMag = lsh.pen;
+        const obs = new THREE.Vector3();
+        const up = new THREE.Vector3();
+        observerKm(ev.tMs, obs, up);
+        ev.klVisible = new THREE.Vector3().subVectors(moon, obs).dot(up) > 0;
+      }
+      return ev;
+    }
+    return null;
+  }
+
+  /** Cari gerhana, lompat ke masa maksimumnya dan jeda simulasi supaya ia boleh diperhatikan. */
+  goToEclipse(kind: "solar" | "lunar", dir: 1 | -1): EclipseEvent | null {
+    const ev = this.findEclipse(kind, dir);
+    if (ev) {
+      this.playing = false;
+      this.setTimestamp(ev.tMs);
+    }
+    return ev;
   }
 
   private emit(force: boolean) {
@@ -1447,92 +2205,30 @@ export class MoonSimulator {
     this.o.onInfo(this.computeInfo());
   }
 
-  // ---------- seret Bulan ----------
-  private pointerNdc(e: PointerEvent) {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    return new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-  }
-
-  /** Longitud ekliptik bagi titik di mana pointer menyilang satah orbit Bulan. */
-  private planeLon(e: PointerEvent): number | null {
-    this.raycaster.setFromCamera(this.pointerNdc(e), this.camera);
-    this.orbitPlane.set(this.oN, 0);
-    const hit = this.raycaster.ray.intersectPlane(this.orbitPlane, new THREE.Vector3());
-    if (!hit) return null;
-    return eclLon(hit);
-  }
-
-  private nearMoon(e: PointerEvent) {
-    if (this.preset === "earth" || this.preset === "moonview" || this.preset === "klsky") return false;
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    const p = this.proj(this.moonU);
-    if (p.behind) return false;
-    const sx = (p.x * 0.5 + 0.5) * rect.width + rect.left;
-    const sy = (-p.y * 0.5 + 0.5) * rect.height + rect.top;
-    const halfFov = Math.tan((this.camera.fov * DEG) / 2);
-    const radPx = (this.moonR / p.depth) * (rect.height / 2 / halfFov);
-    const thr = Math.max(radPx + 8, e.pointerType === "touch" ? 38 : 22);
-    return Math.hypot(e.clientX - sx, e.clientY - sy) < thr;
-  }
-
-  private onHover = (e: PointerEvent) => {
-    if (this.dragging || e.pointerType === "touch") return;
-    this.renderer.domElement.style.cursor = this.nearMoon(e) ? "grab" : "";
-  };
-
+  // ---------- seret (hanya KL Sky View: lihat sekeliling) ----------
   private onPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
-    if (this.preset === "klsky") {
-      if (this.klDrag) return;
-      this.klDrag = { x: e.clientX, y: e.clientY, id: e.pointerId };
-      this.klTrack = null; // seret = lihat sekeliling secara bebas
-      e.stopPropagation();
-      e.preventDefault();
-      this.renderer.domElement.style.cursor = "grabbing";
-      return;
-    }
-    if (!this.nearMoon(e)) return;
-    const u = this.planeLon(e);
+    if (this.preset !== "klsky" || this.klDrag) return;
+    this.klDrag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    this.klTrack = null; // seret = lihat sekeliling secara bebas
     e.stopPropagation();
     e.preventDefault();
-    this.dragging = true;
-    this.wasPlaying = this.playing;
-    this.playing = false;
-    this.controls.enabled = false;
-    this.dragOffset = u === null ? 0 : wrapPi(eclLon(this.moonU) - u);
     this.renderer.domElement.style.cursor = "grabbing";
-    this.emit(true);
   };
 
   private onPointerMove = (e: PointerEvent) => {
-    if (this.klDrag) {
-      if (e.pointerId !== this.klDrag.id) return;
-      const k = (this.klFov * DEG) / Math.max(1, this.o.host.clientHeight); // rad per piksel
-      this.klYaw = wrapPi(this.klYaw - (e.clientX - this.klDrag.x) * k);
-      this.klPitch = THREE.MathUtils.clamp(this.klPitch + (e.clientY - this.klDrag.y) * k, -30 * DEG, 89.5 * DEG);
-      this.klDrag.x = e.clientX;
-      this.klDrag.y = e.clientY;
-      return;
-    }
-    if (!this.dragging) return;
-    const u = this.planeLon(e);
-    if (u === null) return;
-    this.setLon(u + this.dragOffset);
-    this.emit(false);
+    if (!this.klDrag || e.pointerId !== this.klDrag.id) return;
+    const k = (this.klFov * DEG) / Math.max(1, this.o.host.clientHeight); // rad per piksel
+    this.klYaw = wrapPi(this.klYaw - (e.clientX - this.klDrag.x) * k);
+    this.klPitch = THREE.MathUtils.clamp(this.klPitch + (e.clientY - this.klDrag.y) * k, -30 * DEG, 89.5 * DEG);
+    this.klDrag.x = e.clientX;
+    this.klDrag.y = e.clientY;
   };
 
   private onPointerUp = () => {
-    if (this.klDrag) {
-      this.klDrag = null;
-      this.renderer.domElement.style.cursor = "";
-      return;
-    }
-    if (!this.dragging) return;
-    this.dragging = false;
-    this.playing = this.wasPlaying;
-    this.controls.enabled = this.preset !== "earth";
+    if (!this.klDrag) return;
+    this.klDrag = null;
     this.renderer.domElement.style.cursor = "";
-    this.emit(true);
   };
 
   private onWheel = (e: WheelEvent) => {
