@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   MoonSimulator,
   REALTIME_DPS,
+  type AnalemmaFreq,
   type CameraPreset,
   type EclipseEvent,
   type LunarKind,
@@ -24,15 +25,15 @@ const speedFromIdx = (i: number) => REALTIME_DPS * SPEED_STEPS[Math.min(Math.max
 const I0 = 0; // masa nyata (1×) sebagai kelajuan lalai
 
 const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
-  { id: "earth", label: "Earth View", hint: "Pandangan dari permukaan Bumi ke arah Bulan (roda tetikus = zum)" },
+  { id: "earth", label: "Earth View", hint: "Pandangan dari permukaan Bumi ke arah Bulan (roda tetikus = zum; zum masuk untuk menembusi ke dalam Bumi)" },
   { id: "moonview", label: "Moon View", hint: "Pandangan dari Bulan ke arah Bumi (songsang Earth View; roda tetikus = zum)" },
   { id: "top", label: "Top View", hint: "Orbit dilihat dari atas" },
   { id: "side", label: "Side View", hint: "Orbit dilihat dari sisi (inklinasi ≈ 5°)" },
   { id: "sun", label: "Sun View", hint: "Sistem dilihat dari arah Matahari" },
-  { id: "free", label: "Free View", hint: "Kawalan kamera bebas" },
+  { id: "free", label: "Free View", hint: "Kawalan kamera bebas (zum ke arah Bumi untuk menembusi permukaannya)" },
   { id: "moon", label: "Moon Close-up", hint: "Dekati Bulan dan ikut pergerakannya" },
   { id: "klsky", label: "KL Sky View", hint: "Pandangan langit dari permukaan Bumi di Kuala Lumpur: Matahari & Bulan pada kedudukan sebenar (altitud/azimut)" },
-  { id: "earthclose", label: "Earth Close-up", hint: "Dekati Bumi dari sisi Bulan dan ikut arah Bulan (songsang Moon Close-up)" },
+  { id: "earthclose", label: "Earth Close-up", hint: "Dekati Bumi dari sisi Bulan dan ikut arah Bulan (songsang Moon Close-up); zum masuk untuk menembusi ke dalam Bumi" },
 ];
 
 const fmt = (n: number, d = 1) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -78,6 +79,15 @@ function toLocalInputValue(ms: number) {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
+
+const AN_FREQS: { id: AnalemmaFreq; label: string; step: string }[] = [
+  { id: "daily", label: "Harian", step: "+1 hari" },
+  { id: "weekly", label: "Mingguan", step: "+1 minggu" },
+  { id: "monthly", label: "Bulanan", step: "+1 bulan" },
+];
+const fmtLat = (v: number) => `${fmt(Math.abs(v), 2)}°${v >= 0 ? "U" : "S"}`;
+const fmtLon = (v: number) => `${fmt(Math.abs(v), 2)}°${v >= 0 ? "T" : "B"}`;
+const fmtEot = (m: number) => `${m >= 0 ? "+" : "−"}${fmt(Math.abs(m), 1)} min`;
 
 const COMPASS = ["Utara", "Timur Laut", "Timur", "Tenggara", "Selatan", "Barat Daya", "Barat", "Barat Laut"];
 const compassName = (az: number) => COMPASS[Math.round((((az % 360) + 360) % 360) / 45) % 8];
@@ -353,8 +363,12 @@ export default function App() {
     inclination: false,
     earthLines: true,
     eclipseLines: true,
+    xray: true,
   });
   const [tab, setTab] = useState<"controls" | "info" | null>(null);
+  const [anStart, setAnStart] = useState(() => toLocalInputValue(Date.now()));
+  const [anFreq, setAnFreq] = useState<AnalemmaFreq>("weekly");
+  const [anFollow, setAnFollow] = useState(true); // true = mula pada waktu simulasi semasa; false = pilih sendiri
   const [eclipseEvt, setEclipseEvt] = useState<EclipseEvent | null>(null);
   const [eclipseMiss, setEclipseMiss] = useState(false);
   const [fs, setFs] = useState(false);
@@ -419,6 +433,17 @@ export default function App() {
   const canFs = typeof document !== "undefined" && document.fullscreenEnabled;
   const tg = (k: keyof ToggleState) => setToggles((t) => ({ ...t, [k]: !t[k] }));
   const ph = info ? PHASES[info.phaseIndex] : PHASES[0];
+  const an = info?.analemma;
+  const anStep = AN_FREQS.find((f) => f.id === (an?.active ? an.freq : anFreq))!.step;
+  const startAnalemma = () => {
+    if (anFollow) {
+      if (info) sim()?.analemmaStart(info.timestampMs, anFreq); // waktu simulasi semasa (tepat)
+      return;
+    }
+    if (!anStart) return;
+    const parsed = new Date(`${anStart}+08:00`).getTime(); // jam MYT
+    if (!Number.isNaN(parsed)) sim()?.analemmaStart(parsed, anFreq);
+  };
 
   const controls = (
     <div className="p-3 sm:p-4 space-y-4 text-slate-100">
@@ -515,7 +540,7 @@ export default function App() {
           </button>
         </div>
         <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-          Seret = putar · Roda / cubit = zum · Klik kanan / dua jari = pan.
+          Seret = putar · Roda / cubit = zum · Klik kanan / dua jari = pan · Hover Bumi = penanda hijau; klik = kamera ke titik itu menghadap zenit.
           {preset === "earth" && <span className="text-sky-300"> Earth View: kamera di Bumi menjejak Bulan; roda = zum.</span>}
           {preset === "moonview" && <span className="text-sky-300"> Moon View: kamera di Bulan menjejak Bumi; roda = zum.</span>}
           {preset === "klsky" && <span className="text-sky-300"> KL Sky View: seret = lihat sekeliling; roda = zum.</span>}
@@ -568,6 +593,13 @@ export default function App() {
             Label
           </button>
           <button
+            className={`btn col-span-2 ${toggles.xray ? "active" : ""}`}
+            onClick={() => tg("xray")}
+            title="Tunjuk kedudukan Matahari & Bulan yang terlindung di sebalik Bumi: bayang lut sinar dan garis panduan yang menembusi Bumi"
+          >
+            X-ray Bumi
+          </button>
+          <button
             className={`btn col-span-2 ${toggles.earthLines ? "active" : ""}`}
             onClick={() => tg("earthLines")}
             title="Khatulistiwa, Garisan Sartan & Jadi, Bulatan Artik & Antartik, meridian perdana & 180°, serta garis paksi putaran Bumi"
@@ -601,6 +633,111 @@ export default function App() {
           <div className="text-[11px] text-slate-500 mt-1 leading-snug">
             Garisan gerhana muncul apabila gerhana berlaku: paksi bayang, kon <span className="text-amber-300">penumbra</span> &amp; <span className="text-red-400">umbra</span> (Matahari); gelang <span className="text-orange-300">penumbra</span> &amp; <span className="text-red-400">umbra</span> pada Bulan (Bulan). Guna butang gerhana untuk melompat ke gerhana seterusnya.
           </div>
+        )}
+      </section>
+
+      <section>
+        <div className="text-[10px] uppercase tracking-widest text-slate-500 mb-1.5">Analema suria</div>
+        {!an?.active ? (
+          <>
+            <div className="text-[11px] text-slate-400 mb-1">Tarikh &amp; masa mula (MYT)</div>
+            <div className="grid grid-cols-2 gap-1.5 mb-1.5">
+              <button
+                className={`btn !px-1 !text-[11px] ${anFollow ? "active" : ""}`}
+                onClick={() => setAnFollow(true)}
+                title="Mula pada tarikh & masa yang sedang dipaparkan dalam simulasi"
+              >
+                Ikut waktu simulasi
+              </button>
+              <button
+                className={`btn !px-1 !text-[11px] ${!anFollow ? "active" : ""}`}
+                onClick={() => {
+                  if (info) setAnStart(toLocalInputValue(info.timestampMs)); // permulaan: waktu simulasi semasa
+                  setAnFollow(false);
+                }}
+              >
+                Pilih sendiri
+              </button>
+            </div>
+            {anFollow ? (
+              <div className="rounded-lg bg-white/5 border border-white/15 px-2.5 py-1.5 text-[11px] tabular-nums text-sky-300">
+                {info ? formatDateTime(info.timestampMs) : "—"}
+              </div>
+            ) : (
+              <input
+                id="an-start"
+                type="datetime-local"
+                className="w-full rounded-lg bg-white/5 border border-white/15 px-2.5 py-1.5 text-[11px] text-slate-100 tabular-nums"
+                value={anStart}
+                onChange={(e) => setAnStart(e.target.value)}
+              />
+            )}
+            <div className="text-[11px] text-slate-400 mt-2 mb-1">Kekerapan jejak</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {AN_FREQS.map((f) => (
+                <button key={f.id} className={`btn !px-1 !text-[11px] ${anFreq === f.id ? "active" : ""}`} onClick={() => setAnFreq(f.id)}>
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <button className="btn w-full mt-2" disabled={anFollow ? !info : !anStart} onClick={startAnalemma}>
+              ◎ Mula jejak analema
+            </button>
+            <div className="text-[11px] text-slate-500 mt-1 leading-snug">
+              Jam yang sama dikekalkan; hanya tarikh berubah. Titik ditinggalkan di tempat Matahari tegak, sehingga cukup setahun.
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+              <span>
+                {AN_FREQS.find((f) => f.id === an.freq)!.label} · mula {formatDateMYT(an.startMs)} {formatClockMYT(an.startMs)}
+              </span>
+              <span className="tabular-nums text-sky-300">{an.count} titik</span>
+            </div>
+            <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div className="h-full bg-rose-400 transition-all" style={{ width: `${Math.min(100, (an.spanDays / 365) * 100)}%` }} />
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums">{fmt(an.spanDays, 0)} / 365 hari</div>
+
+            {an.last && (
+              <div className="mt-1.5 rounded-lg bg-white/5 border border-white/10 p-2 text-[11px] leading-snug text-slate-300">
+                <div className="flex justify-between">
+                  <span>Matahari tegak di</span>
+                  <span className="tabular-nums text-amber-300 font-semibold">
+                    {fmtLat(an.last.lat)} · {fmtLon(an.last.lon)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Persamaan masa</span>
+                  <span className="tabular-nums text-sky-300">{fmtEot(an.last.eotMin)}</span>
+                </div>
+              </div>
+            )}
+
+            {an.complete ? (
+              <div className="mt-2 rounded-lg bg-emerald-500/10 border border-emerald-400/30 p-2 text-[11px] leading-snug text-emerald-200">
+                ✔ Setahun lengkap ({an.count} titik). Perhatikan sama ada titik membentuk angka 8 (analema) di permukaan Bumi.
+              </div>
+            ) : (
+              <button className="btn w-full mt-2" onClick={() => sim()?.analemmaNext()} title={an.nextMs ? formatDateTime(an.nextMs) : ""}>
+                Seterusnya ▶ <span className="text-slate-400 text-[11px]">({anStep})</span>
+              </button>
+            )}
+            {!an.complete && an.nextMs && <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums">Seterusnya: {formatDateTime(an.nextMs)}</div>}
+
+            <div className="grid grid-cols-2 gap-1.5 mt-2">
+              <button className={`btn !text-[11px] ${an.showLine ? "active" : ""}`} onClick={() => sim()?.analemmaSetLine(!an.showLine)}>
+                Sambung titik
+              </button>
+              <button className="btn warn !text-[11px]" onClick={() => sim()?.analemmaClear()}>
+                ✕ Padam jejak
+              </button>
+            </div>
+            <div className="text-[10px] text-slate-500 mt-1 leading-snug">
+              Simulasi dijeda semasa jejak. Setiap kali titik ditambah, kamera berputar ke sisi Matahari (Free View) supaya titik terkini di tengah; seret untuk mengambil alih, roda untuk zum.
+            </div>
+          </>
         )}
       </section>
     </div>
