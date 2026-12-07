@@ -4,6 +4,7 @@ import {
   REALTIME_DPS,
   type AnalemmaFreq,
   type CameraPreset,
+  type CamBody,
   type EclipseEvent,
   type LunarKind,
   type ScaleMode,
@@ -34,7 +35,15 @@ const PRESETS: { id: CameraPreset; label: string; hint: string }[] = [
   { id: "moon", label: "Moon Close-up", hint: "Dekati Bulan dan ikut pergerakannya" },
   { id: "klsky", label: "KL Sky View", hint: "Pandangan langit dari permukaan Bumi di Kuala Lumpur: Matahari & Bulan pada kedudukan sebenar (altitud/azimut)" },
   { id: "earthclose", label: "Earth Close-up", hint: "Dekati Bumi dari sisi Bulan dan ikut arah Bulan (songsang Moon Close-up); zum masuk untuk menembusi ke dalam Bumi" },
+  { id: "earthsun", label: "Earth Close-up (Sun)", hint: "Dekati Bumi dari sisi Matahari dan ikut arah Matahari: sentiasa melihat separuh siang Bumi; zum masuk untuk menembusi ke dalam Bumi" },
 ];
+
+const BODIES: { id: CamBody; label: string }[] = [
+  { id: "earth", label: "🌍 Bumi" },
+  { id: "moon", label: "🌙 Bulan" },
+  { id: "sun", label: "☀ Matahari" },
+];
+const bodyName = (b: CamBody) => BODIES.find((x) => x.id === b)?.label.replace(/^\S+\s/, "") ?? b;
 
 const fmt = (n: number, d = 1) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
@@ -69,6 +78,14 @@ function formatDateTime(ms: number) {
   }).format(new Date(ms)) + " MYT";
 }
 
+/** Tarikh (Melayu) + masa 12 jam dengan AM/PM (untuk panel tajuk). */
+function formatHeaderDateTime(ms: number) {
+  const d = new Date(ms);
+  const date = new Intl.DateTimeFormat("ms-MY", { timeZone: MYT, dateStyle: "medium" }).format(d);
+  const time = new Intl.DateTimeFormat("en-US", { timeZone: MYT, hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true }).format(d);
+  return `${date}, ${time.replace(/\u202f/g, " ")} MYT`;
+}
+
 const DATE_FMT = new Intl.DateTimeFormat("ms-MY", { timeZone: MYT, dateStyle: "medium" });
 const CLOCK_FMT = new Intl.DateTimeFormat("en-GB", { timeZone: MYT, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const formatDateMYT = (ms: number) => DATE_FMT.format(new Date(ms));
@@ -85,6 +102,7 @@ const AN_FREQS: { id: AnalemmaFreq; label: string; step: string }[] = [
   { id: "weekly", label: "Mingguan", step: "+1 minggu" },
   { id: "monthly", label: "Bulanan", step: "+1 bulan" },
 ];
+const AN_SPEEDS = [1, 2, 3, 4, 5];
 const fmtLat = (v: number) => `${fmt(Math.abs(v), 2)}°${v >= 0 ? "U" : "S"}`;
 const fmtLon = (v: number) => `${fmt(Math.abs(v), 2)}°${v >= 0 ? "T" : "B"}`;
 const fmtEot = (m: number) => `${m >= 0 ? "+" : "−"}${fmt(Math.abs(m), 1)} min`;
@@ -352,6 +370,8 @@ export default function App() {
 
   const [info, setInfo] = useState<SimInfo | null>(null);
   const [preset, setPreset] = useState<CameraPreset>("earth");
+  const [camPivot, setCamPivot] = useState<CamBody>("earth"); // pusat putaran kamera tersuai
+  const [camFace, setCamFace] = useState<CamBody>("moon"); // jasad yang dihadap kamera tersuai
   const [scale, setScale] = useState<ScaleMode>("real");
   const [speedIdx, setSpeedIdx] = useState(I0);
   const [toggles, setToggles] = useState<ToggleState>({
@@ -361,9 +381,9 @@ export default function App() {
     labels: false,
     ecliptic: false,
     inclination: false,
-    earthLines: true,
+    earthLines: false,
     eclipseLines: true,
-    xray: true,
+    xray: false,
   });
   const [tab, setTab] = useState<"controls" | "info" | null>(null);
   const [anStart, setAnStart] = useState(() => toLocalInputValue(Date.now()));
@@ -380,7 +400,7 @@ export default function App() {
     if (!hostRef.current || !miniRef.current) return;
     let sim: MoonSimulator;
     try {
-      sim = new MoonSimulator({ host: hostRef.current, miniEl: miniRef.current, onInfo: setInfo, onPreset: setPreset });
+      sim = new MoonSimulator({ host: hostRef.current, miniEl: miniRef.current, onInfo: setInfo, onPreset: setPreset, onPivot: setCamPivot });
     } catch (e) {
       console.error(e);
       setWebglError(true);
@@ -434,7 +454,20 @@ export default function App() {
   const tg = (k: keyof ToggleState) => setToggles((t) => ({ ...t, [k]: !t[k] }));
   const ph = info ? PHASES[info.phaseIndex] : PHASES[0];
   const an = info?.analemma;
+  const anLocked = !!an?.active && !an.complete; // kamera dikunci pada Earth Close-up (Sun) semasa jejak analema
   const anStep = AN_FREQS.find((f) => f.id === (an?.active ? an.freq : anFreq))!.step;
+  const anSpeedBtns = (
+    <>
+      <div className="text-[11px] text-slate-400 mt-2 mb-1">Kelajuan jejak (1× = 1 titik / saat)</div>
+      <div className="grid grid-cols-5 gap-1.5">
+        {AN_SPEEDS.map((m) => (
+          <button key={m} className={`btn !px-1 !text-[11px] ${an?.speedMul === m ? "active" : ""}`} onClick={() => sim()?.analemmaSetSpeed(m)}>
+            {m}×
+          </button>
+        ))}
+      </div>
+    </>
+  );
   const startAnalemma = () => {
     if (anFollow) {
       if (info) sim()?.analemmaStart(info.timestampMs, anFreq); // waktu simulasi semasa (tepat)
@@ -531,11 +564,11 @@ export default function App() {
         <div className="text-[10px] uppercase tracking-widest text-slate-500 mb-1.5">Kamera</div>
         <div className="grid grid-cols-2 gap-1.5">
           {PRESETS.map((p) => (
-            <button key={p.id} title={p.hint} className={`btn ${preset === p.id ? "active" : ""}`} onClick={() => sim()?.setPreset(p.id)}>
+            <button key={p.id} title={anLocked ? "Dikunci semasa jejak analema" : p.hint} disabled={anLocked && p.id !== "earthsun"} className={`btn ${preset === p.id ? "active" : ""}`} onClick={() => sim()?.setPreset(p.id)}>
               {p.label}
             </button>
           ))}
-          <button className="btn" onClick={() => sim()?.resetView()}>
+          <button className="btn" disabled={anLocked} onClick={() => sim()?.resetView()}>
             ⟲ Reset View
           </button>
         </div>
@@ -544,6 +577,46 @@ export default function App() {
           {preset === "earth" && <span className="text-sky-300"> Earth View: kamera di Bumi menjejak Bulan; roda = zum.</span>}
           {preset === "moonview" && <span className="text-sky-300"> Moon View: kamera di Bulan menjejak Bumi; roda = zum.</span>}
           {preset === "klsky" && <span className="text-sky-300"> KL Sky View: seret = lihat sekeliling; roda = zum.</span>}
+          {preset === "custom" && (
+            <span className="text-sky-300">
+              {" "}
+              Kamera tersuai: seret = orbit mengelilingi {bodyName(camPivot)}, sentiasa menghala ke {bodyName(camFace)}; roda = zum; pan dimatikan.
+            </span>
+          )}
+        </div>
+        <div className="mt-2 rounded-lg bg-white/5 border border-white/10 p-2">
+          <div className="text-[10px] uppercase tracking-widest text-slate-500 mb-1">Pusat putaran & arah pandang</div>
+          <div className="text-[11px] text-slate-400 mb-0.5">Pusat putaran kamera</div>
+          <div className="grid grid-cols-3 gap-1">
+            {BODIES.map((b) => (
+              <button
+                key={b.id}
+                title={`Jadikan ${bodyName(b.id)} pusat putaran kamera (kedudukan kamera tidak berubah)`}
+                className={`btn ${preset !== "klsky" && camPivot === b.id ? "active" : ""}`}
+                disabled={preset === "klsky"}
+                onClick={() => sim()?.setPivot(b.id)}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-1.5 mb-0.5">Kamera menghala ke</div>
+          <div className="grid grid-cols-3 gap-1">
+            {BODIES.map((b) => (
+              <button
+                key={b.id}
+                title={`Kamera sentiasa menghadap ${bodyName(b.id)}`}
+                disabled={anLocked}
+                className={`btn ${preset === "custom" && camFace === b.id ? "active" : ""}`}
+                onClick={() => {
+                  setCamFace(b.id);
+                  sim()?.setCustomCamera(camPivot, b.id);
+                }}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
         </div>
         {preset === "klsky" && info && (
           <div className="mt-1.5 rounded-lg bg-white/5 border border-white/10 p-2 text-[11px] leading-snug text-slate-300">
@@ -595,9 +668,9 @@ export default function App() {
           <button
             className={`btn col-span-2 ${toggles.xray ? "active" : ""}`}
             onClick={() => tg("xray")}
-            title="Tunjuk kedudukan Matahari & Bulan yang terlindung di sebalik Bumi: bayang lut sinar dan garis panduan yang menembusi Bumi"
+            title="Tunjuk jasad yang terlindung: Matahari & Bulan di sebalik Bumi, serta Bumi & Matahari di sebalik Bulan — bayang lut sinar dan garis panduan yang menembusi"
           >
-            X-ray Bumi
+            X-ray Bumi & Bulan
           </button>
           <button
             className={`btn col-span-2 ${toggles.earthLines ? "active" : ""}`}
@@ -680,11 +753,12 @@ export default function App() {
                 </button>
               ))}
             </div>
+            {anSpeedBtns}
             <button className="btn w-full mt-2" disabled={anFollow ? !info : !anStart} onClick={startAnalemma}>
               ◎ Mula jejak analema
             </button>
             <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-              Jam yang sama dikekalkan; hanya tarikh berubah. Titik ditinggalkan di tempat Matahari tegak, sehingga cukup setahun.
+              Masa dihentikan dan jam yang sama dikekalkan; tarikh dianjak setiap 1 saat mengikut kekerapan dipilih. Titik ditinggalkan di tempat Matahari tegak sehingga cukup setahun.
             </div>
           </>
         ) : (
@@ -720,11 +794,12 @@ export default function App() {
                 ✔ Setahun lengkap ({an.count} titik). Perhatikan sama ada titik membentuk angka 8 (analema) di permukaan Bumi.
               </div>
             ) : (
-              <button className="btn w-full mt-2" onClick={() => sim()?.analemmaNext()} title={an.nextMs ? formatDateTime(an.nextMs) : ""}>
-                Seterusnya ▶ <span className="text-slate-400 text-[11px]">({anStep})</span>
+              <button className="btn w-full mt-2" onClick={() => (an.running ? sim()?.analemmaPause() : sim()?.analemmaNext())} title={an.nextMs ? formatDateTime(an.nextMs) : ""}>
+                {an.running ? "⏸ Jeda" : "▶ Sambung"} <span className="text-slate-400 text-[11px]">({anStep} / saat)</span>
               </button>
             )}
-            {!an.complete && an.nextMs && <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums">Seterusnya: {formatDateTime(an.nextMs)}</div>}
+            {!an.complete && anSpeedBtns}
+            {!an.complete && an.nextMs && <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums">{an.running ? "Menuju" : "Seterusnya"}: {formatDateTime(an.nextMs)}</div>}
 
             <div className="grid grid-cols-2 gap-1.5 mt-2">
               <button className={`btn !text-[11px] ${an.showLine ? "active" : ""}`} onClick={() => sim()?.analemmaSetLine(!an.showLine)}>
@@ -735,7 +810,7 @@ export default function App() {
               </button>
             </div>
             <div className="text-[10px] text-slate-500 mt-1 leading-snug">
-              Simulasi dijeda semasa jejak. Setiap kali titik ditambah, kamera berputar ke sisi Matahari (Free View) supaya titik terkini di tengah; seret untuk mengambil alih, roda untuk zum.
+              Kamera dikunci pada Earth Close-up (Sun) sehingga analema selesai (seret = orbit, roda = zum). Masa dihentikan; tarikh dianjak setiap 1 saat (jam kekal). Tekan "Jeda" / "Sambung" untuk mengawal.
             </div>
           </>
         )}
@@ -743,8 +818,47 @@ export default function App() {
     </div>
   );
 
+  const phaseCard = (
+  <div className="panel px-2 py-1 lg:px-3 lg:py-2 lg:flex-1 min-w-0 text-right lg:text-left max-w-[6.5rem] sm:max-w-none lg:max-w-none">
+    <div className="hidden lg:block text-[10px] uppercase tracking-widest text-sky-300/80">Dilihat dari Bumi</div>
+    <div className="text-[11px] sm:text-sm font-bold leading-tight">
+      {PHASE_ICON[ph.id]} {ph.en}
+    </div>
+    <div className="hidden lg:block text-[11px] text-slate-400">{ph.ms}</div>
+    <div className="text-[11px] lg:text-[12px] lg:mt-1 tabular-nums">
+      <span className="text-amber-300 font-semibold">{fmt(info?.illumination ?? 0, 0)}%</span> bercahaya
+    </div>
+    {info && (
+      <div className="mt-1 pt-1 border-t border-white/10 text-[10px] lg:text-[11px] leading-snug tabular-nums text-slate-300">
+        <div className="flex justify-between gap-2">
+          <span className="text-slate-400">
+            <span className="lg:hidden">📅</span>
+            <span className="hidden lg:inline">Tarikh</span>
+          </span>
+          <span className="font-semibold text-slate-100">{formatDateMYT(info.timestampMs)}</span>
+        </div>
+        <div className="flex justify-between gap-2">
+          <span className="text-slate-400">
+            ↑<span className="hidden lg:inline"> Terbit</span>
+          </span>
+          <span className="font-semibold text-sky-300">{formatClockMYT(info.moonrise)}</span>
+        </div>
+        <div className="flex justify-between gap-2">
+          <span className="text-slate-400">
+            ↓<span className="hidden lg:inline"> Terbenam</span>
+          </span>
+          <span className="font-semibold text-sky-300">{formatClockMYT(info.moonset)}</span>
+        </div>
+        <div className="hidden lg:block text-[9px] text-slate-500">Waktu Malaysia (MYT) · Kuala Lumpur</div>
+      </div>
+    )}
+  </div>
+  );
+
   return (
-    <div className="fixed inset-0 overflow-hidden bg-[#02030a] text-slate-100 select-none">
+    <div className="fixed inset-0 overflow-hidden bg-[#02030a] text-slate-100 select-none lg:flex">
+      {/* kawasan canvas: mobil = penuh skrin (panel overlay); desktop = lajur tengah antara dua panel */}
+      <div className="absolute inset-0 overflow-hidden lg:relative lg:inset-auto lg:flex-1 lg:min-w-0">
       <div ref={hostRef} className="absolute inset-0" />
 
       {webglError && (
@@ -783,9 +897,9 @@ export default function App() {
         <div className="pointer-events-auto flex flex-col gap-2 min-w-0">
           <div className="panel px-3 py-2 w-fit max-w-full lg:absolute lg:left-1/2 lg:top-3 lg:-translate-x-1/2 lg:w-max lg:text-center">
             <div className="flex items-center gap-3 flex-wrap lg:flex-col lg:gap-0.5 lg:flex-nowrap">
-              <h1 className="text-base sm:text-lg font-bold tracking-wide leading-tight truncate">🌙 3D Moon Phase Simulator</h1>
+              <h1 className="text-base sm:text-lg font-bold tracking-wide leading-tight truncate">🌍 Spherical Earth Simulation</h1>
               <span className="text-xs sm:text-sm font-semibold tabular-nums text-sky-300">
-                {info ? formatDateTime(info.timestampMs) : "—"}
+                {info ? formatHeaderDateTime(info.timestampMs) : "—"}
               </span>
               <span className="text-xs sm:text-sm font-semibold tabular-nums text-amber-300" title="Kelajuan simulasi">
                 ⏱ {info?.direction === -1 ? "−" : ""}
@@ -829,57 +943,29 @@ export default function App() {
         </div>
       </header>
 
-      <div className="absolute right-2 top-[7.4rem] sm:top-[8.6rem] lg:top-[4.6rem] lg:right-3 lg:w-80 flex flex-col items-end lg:flex-row lg:items-stretch gap-1.5">
+      {/* mini-paparan Bulan dilukis pada canvas utama (scissor), jadi kekal di dalam kawasan canvas */}
+      <div className="absolute right-2 top-[7.4rem] sm:top-[8.6rem] lg:top-[4.6rem] lg:right-3 flex flex-col items-end gap-1.5">
         <div
           ref={miniRef}
           className="shrink-0 w-24 h-24 sm:w-28 sm:h-28 lg:w-32 lg:h-32 rounded-sm border-2 border-white/25"
           title="Bulan dilihat dari Bumi"
         />
-        <div className="panel px-2 py-1 lg:px-3 lg:py-2 lg:flex-1 min-w-0 text-right lg:text-left max-w-[6.5rem] sm:max-w-none lg:max-w-none">
-          <div className="hidden lg:block text-[10px] uppercase tracking-widest text-sky-300/80">Dilihat dari Bumi</div>
-          <div className="text-[11px] sm:text-sm font-bold leading-tight">
-            {PHASE_ICON[ph.id]} {ph.en}
-          </div>
-          <div className="hidden lg:block text-[11px] text-slate-400">{ph.ms}</div>
-          <div className="text-[11px] lg:text-[12px] lg:mt-1 tabular-nums">
-            <span className="text-amber-300 font-semibold">{fmt(info?.illumination ?? 0, 0)}%</span> bercahaya
-          </div>
-          {info && (
-            <div className="mt-1 pt-1 border-t border-white/10 text-[10px] lg:text-[11px] leading-snug tabular-nums text-slate-300">
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">
-                  <span className="lg:hidden">📅</span>
-                  <span className="hidden lg:inline">Tarikh</span>
-                </span>
-                <span className="font-semibold text-slate-100">{formatDateMYT(info.timestampMs)}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">
-                  ↑<span className="hidden lg:inline"> Terbit</span>
-                </span>
-                <span className="font-semibold text-sky-300">{formatClockMYT(info.moonrise)}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">
-                  ↓<span className="hidden lg:inline"> Terbenam</span>
-                </span>
-                <span className="font-semibold text-sky-300">{formatClockMYT(info.moonset)}</span>
-              </div>
-              <div className="hidden lg:block text-[9px] text-slate-500">Waktu Malaysia (MYT) · Kuala Lumpur</div>
-            </div>
-          )}
-        </div>
+        <div className="lg:hidden">{phaseCard}</div>
       </div>
+    </div>
 
       <aside
-        className={`${tab === "controls" ? "block" : "hidden"} lg:block panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh] lg:left-3 lg:right-auto lg:w-80 lg:bottom-3 lg:top-[9rem] lg:max-h-none`}
+        className={`${tab === "controls" ? "block" : "hidden"} lg:block panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh] lg:static lg:order-first lg:w-80 lg:shrink-0 lg:my-3 lg:ml-3 lg:mr-0 lg:max-h-none`}
       >
         {controls}
       </aside>
 
-      <aside className="hidden lg:block panel scroll-thin overflow-y-auto absolute right-3 w-80 top-[13.6rem] bottom-3">
-        <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} ec={ec} />
-      </aside>
+      <div className="hidden lg:flex lg:order-last flex-col gap-1.5 w-80 shrink-0 min-h-0 my-3 mr-3 ml-0">
+        <div className="shrink-0">{phaseCard}</div>
+        <aside className="panel scroll-thin overflow-y-auto flex-1 min-h-0">
+          <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} ec={ec} />
+        </aside>
+      </div>
 
       <aside className={`${tab === "info" ? "block" : "hidden"} lg:hidden panel scroll-thin overflow-y-auto absolute left-2 right-2 bottom-14 max-h-[48vh]`}>
         <InfoPanel info={info} onJump={(a) => sim()?.jumpToPhase(a)} ec={ec} />
