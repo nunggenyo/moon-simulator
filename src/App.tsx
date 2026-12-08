@@ -382,6 +382,9 @@ export default function App() {
     ecliptic: false,
     inclination: false,
     earthLines: false,
+    klFlag: true,
+    moonOrbit: true,
+    earthOrbit: true,
     eclipseLines: true,
     xray: false,
   });
@@ -665,6 +668,12 @@ export default function App() {
           <button className={`btn ${toggles.labels ? "active" : ""}`} onClick={() => tg("labels")}>
             Label
           </button>
+          <button className={`btn ${toggles.moonOrbit ? "active" : ""}`} onClick={() => tg("moonOrbit")} title="Garis orbit Bulan mengelilingi Bumi">
+            Orbit Bulan
+          </button>
+          <button className={`btn ${toggles.earthOrbit ? "active" : ""}`} onClick={() => tg("earthOrbit")} title="Garis orbit Bumi mengelilingi Matahari">
+            Orbit Bumi
+          </button>
           <button
             className={`btn col-span-2 ${toggles.xray ? "active" : ""}`}
             onClick={() => tg("xray")}
@@ -678,6 +687,13 @@ export default function App() {
             title="Khatulistiwa, Garisan Sartan & Jadi, Bulatan Artik & Antartik, meridian perdana & 180°, serta garis paksi putaran Bumi"
           >
             Garis Bumi & paksi putaran
+          </button>
+          <button
+            className={`btn col-span-2 ${toggles.klFlag ? "active" : ""}`}
+            onClick={() => tg("klFlag")}
+            title="Jalur Gemilang bersaiz sebenar (tinggi kain 100 km, panjang 200 km) dipacak di Kuala Lumpur — saiz tetap mengikut skala Bumi"
+          >
+            Bendera Malaysia di KL
           </button>
           <button className={`btn col-span-2 ${toggles.ecliptic ? "active" : ""}`} onClick={() => tg("ecliptic")}>
             Satah ekliptik

@@ -107,6 +107,9 @@ export interface ToggleState {
   ecliptic: boolean;
   inclination: boolean; // sudut condong orbit Bulan terhadap satah ekliptik
   earthLines: boolean; // garis latitud/longitud utama Bumi + garis paksi putaran
+  moonOrbit: boolean; // garis orbit Bulan mengelilingi Bumi (biru)
+  earthOrbit: boolean; // garis orbit Bumi mengelilingi Matahari (oren)
+  klFlag: boolean; // Jalur Gemilang bersaiz sebenar (skala Bumi) yang dipacak di Kuala Lumpur
   eclipseLines: boolean; // paksi, kon & bayang gerhana (muncul hanya semasa gerhana)
   xray: boolean; // tunjuk jasad yang terlindung: Matahari/Bulan di sebalik Bumi, serta Bumi/Matahari di sebalik Bulan (ghost + garis panduan)
 }
@@ -131,6 +134,7 @@ const ECL_CURVE_N = 96; // bilangan titik garis bulatan kuning gerhana di permuk
 const ECL_SEG = 64; // bilangan segmen kon bayang gerhana
 const ORBIT_SAMPLES = 360;
 const EARTH_ORBIT_SAMPLES = 1024; // garis orbit Bumi mengelilingi Matahari
+const EO_REBUILD_DAYS = 0.001; // bina semula garis orbit Bumi apabila masa beralih ≥ 0.001 hari (≈ 86 s): sisihan Bumi dari garis ≈ 7 km
 const TROPICAL_YEAR = 365.2422; // hari
 const EARTH_ORBIT_COLOR = 0xffa657; // oren (orbit Bulan: biru 0x7db4ff)
 const AN_MAX = 512; // kapasiti titik analema (harian setahun = 366)
@@ -421,6 +425,104 @@ function makeEarthLines(): THREE.Group {
   return g;
 }
 
+/** Saiz bendera dalam km SEBENAR di Bumi (nisbah Jalur Gemilang 1:2). Anak earthMesh → ikut skala Bumi (earthK) secara automatik. */
+const FLAG_H_KM = 100; // tinggi kain bendera
+const FLAG_W_KM = FLAG_H_KM * 2; // panjang kain bendera
+const FLAG_POLE_KM = 215; // tinggi tiang dari permukaan
+const FLAG_TOP_KM = 213; // paras atas kain bendera dari permukaan
+
+/** Tekstur Jalur Gemilang: 14 jalur merah-putih, kanton biru (½ panjang, 8 jalur tinggi), bulan sabit & bintang 14 bucu. */
+function makeMalaysiaFlagTexture(): THREE.CanvasTexture {
+  const W = 1024;
+  const H = 512;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const g = c.getContext("2d")!;
+  const sh = H / 14;
+  for (let i = 0; i < 14; i++) {
+    g.fillStyle = i % 2 === 0 ? "#cc0001" : "#ffffff"; // jalur teratas merah, terbawah putih
+    g.fillRect(0, Math.floor(i * sh), W, Math.ceil(sh) + 1);
+  }
+  const BLUE = "#010066";
+  const YELLOW = "#ffcc00";
+  const cw = W / 2;
+  const ch = sh * 8;
+  g.fillStyle = BLUE;
+  g.fillRect(0, 0, cw, ch);
+  // bulan sabit: cakera kuning, ditebuk cakera biru yang dianjak ke kanan
+  const cy = ch / 2;
+  const R = ch * 0.34;
+  const cx = cw * 0.37;
+  g.fillStyle = YELLOW;
+  g.beginPath();
+  g.arc(cx, cy, R, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = BLUE;
+  g.beginPath();
+  g.arc(cx + R * 0.28, cy, R * 0.8, 0, Math.PI * 2);
+  g.fill();
+  // bintang 14 bucu (satu bucu menghala ke atas)
+  const sx = cw * 0.62;
+  const so = ch * 0.3;
+  const si = so * 0.5;
+  g.fillStyle = YELLOW;
+  g.beginPath();
+  for (let i = 0; i < 28; i++) {
+    const r = i % 2 === 0 ? so : si;
+    const a = -Math.PI / 2 + (i * Math.PI) / 14;
+    const x = sx + r * Math.cos(a);
+    const y = cy + r * Math.sin(a);
+    if (i === 0) g.moveTo(x, y);
+    else g.lineTo(x, y);
+  }
+  g.closePath();
+  g.fill();
+  const tx = new THREE.CanvasTexture(c);
+  tx.colorSpace = THREE.SRGBColorSpace;
+  tx.anisotropy = 8;
+  return tx;
+}
+
+/**
+ * Bendera Malaysia yang dipacak di Kuala Lumpur (OBS_LAT, OBS_LON_E) pada permukaan elipsoid WGS-84.
+ * Kumpulan ini anak earthMesh (unit scene = 1000 km, geometri dalam km sebenar ÷ KM_PER_UNIT), jadi ia berputar
+ * bersama Bumi dan saiznya sentiasa tetap mengikut skala Bumi (membesar bersama Bumi dalam mod Enhanced).
+ * Bingkai tempatan: x = Timur, y = Atas (normal geodetik), z = Selatan. Kain bendera terbentang ke Timur dalam satah
+ * Timur–Atas (menghadap Utara/Selatan); bahan tidak bercahaya (MeshBasicMaterial) supaya kelihatan juga di sisi malam.
+ */
+function makeMalaysiaFlag(): THREE.Group {
+  const root = new THREE.Group();
+  const u = (km: number) => km / KM_PER_UNIT;
+  const lon = OBS_LON_E * DEG;
+  const cl = Math.cos(lon);
+  const sl = Math.sin(lon);
+  const up = new THREE.Vector3(Math.cos(OBS_LAT) * cl, Math.sin(OBS_LAT), -Math.cos(OBS_LAT) * sl);
+  const east = new THREE.Vector3(-sl, 0, -cl);
+  const south = new THREE.Vector3().crossVectors(east, up);
+  root.position.copy(geodeticPoint(OBS_LAT, lon, 0));
+  root.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(east, up, south));
+
+  // tiang + bola emas di hujung
+  const poleR = u(1.7);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(poleR, poleR, u(FLAG_POLE_KM), 8), new THREE.MeshBasicMaterial({ color: 0xe6e6e6 }));
+  pole.position.y = u(FLAG_POLE_KM) / 2;
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(u(4), 12, 8), new THREE.MeshBasicMaterial({ color: 0xffcc00 }));
+  ball.position.y = u(FLAG_POLE_KM);
+  root.add(pole, ball);
+
+  // kain bendera: dua muka (belakang ialah imej cermin, seperti kain sebenar)
+  const w = u(FLAG_W_KM);
+  const h = u(FLAG_H_KM);
+  const cloth = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: makeMalaysiaFlagTexture(), side: THREE.DoubleSide }),
+  );
+  cloth.position.set(poleR + w / 2, u(FLAG_TOP_KM) - h / 2, 0);
+  root.add(cloth);
+  return root;
+}
+
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const AXIS_Z = new THREE.Vector3(0, 0, 1);
 const AXIS_X = new THREE.Vector3(1, 0, 0);
@@ -484,6 +586,7 @@ export class MoonSimulator {
   private sunLine: THREE.Line;
   private moonLine: THREE.Line;
   private earthLines: THREE.Group; // graticule utama + paksi putaran (anak earthMesh)
+  private klFlag: THREE.Group; // bendera Malaysia di Kuala Lumpur (anak earthMesh: berputar & berskala bersama Bumi)
   // garisan gerhana (paksi, kon umbra/penumbra, gelang keratan, bintik bayang di Bumi)
   private eclGrp!: THREE.Group;
   private eclSolar!: { axis: THREE.Line; pen: THREE.Mesh; umb: THREE.Mesh; penRing: THREE.LineSegments; umbRing: THREE.LineSegments; dot: THREE.Mesh };
@@ -617,7 +720,7 @@ export class MoonSimulator {
   private dir: 1 | -1 = 1;
   private speed = REALTIME_DPS; // hari / saat — lalai: masa nyata (1×)
   private scaleMode: ScaleMode = "real";
-  private toggles: ToggleState = { rotateEarth: true, terminator: true, guides: true, labels: true, ecliptic: true, inclination: false, earthLines: false, eclipseLines: true, xray: false };
+  private toggles: ToggleState = { rotateEarth: true, terminator: true, guides: true, labels: true, ecliptic: true, inclination: false, earthLines: false, klFlag: true, moonOrbit: true, earthOrbit: true, eclipseLines: true, xray: false };
 
   // kamera
   private preset: CameraPreset = "free";
@@ -733,6 +836,8 @@ export class MoonSimulator {
     this.earthMesh = new THREE.Mesh(makeEarthGeometry(), this.earthMat);
     this.earthLines = makeEarthLines();
     this.earthMesh.add(this.earthLines);
+    this.klFlag = makeMalaysiaFlag();
+    this.earthMesh.add(this.klFlag);
     earthGroup.add(this.earthMesh);
     this.scene.add(earthGroup);
 
@@ -1668,10 +1773,14 @@ export class MoonSimulator {
    * Garis dilukis sebagai S_sekarang − S(τ) untuk satu tahun tropika berpusat pada masa t: ia melalui asal (Bumi)
    * dan berpusat pada Matahari dengan skala yang sama seperti Matahari yang dipaparkan (Real / Enhanced).
    * Geometri disimpan relatif kepada Matahari pada masa binaan; kedudukan garis dianjak setiap bingkai mengikut
-   * Matahari (lihat step) dan hanya dibina semula apabila masa beralih >0.25 hari atau mod skala berubah.
+   * Matahari (lihat step) dan dibina semula apabila masa beralih >EO_REBUILD_DAYS atau mod skala berubah.
+   * Bumi tepat pada bucu k = half semasa binaan, tetapi di antara dua bucu poligon menyimpang daripada lengkung
+   * sebenar (sagitta ≈ 700 km pada 1024 sampel). Dengan ambang 0.25 hari, Bumi tersasar sehingga ≈ 690 km daripada
+   * garis lalu melompat kembali ke 0 setiap binaan semula (garis kelihatan terhenjut). Ambang kecil memastikan
+   * sisihan sentiasa beberapa km sahaja (tidak kelihatan); kos binaan semula ≈ 1024 panggilan sunState.
    */
   private updateEarthOrbitPath(t: number, real: boolean) {
-    if (this.eoBuiltReal === real && Number.isFinite(this.eoBuiltT) && Math.abs(t - this.eoBuiltT) < 0.25) return;
+    if (this.eoBuiltReal === real && Number.isFinite(this.eoBuiltT) && Math.abs(t - this.eoBuiltT) < EO_REBUILD_DAYS) return;
     this.eoBuiltT = t;
     this.eoBuiltReal = real;
     const dist = (r: number) => (real ? r / KM_PER_UNIT : (ENH.sunDist * r) / EARTH.a);
@@ -2485,6 +2594,7 @@ export class MoonSimulator {
 
     // penanda titik sub-solar & sub-lunar (mengikut togol "Garis panduan"); bertindih apabila Bulan Baru
     this.earthLines.visible = this.toggles.earthLines;
+    this.klFlag.visible = this.toggles.klFlag;
     this.subSolar.visible = this.subLunar.visible = this.toggles.guides;
     if (this.toggles.guides) {
       if (this.insideEarth) {
@@ -2515,8 +2625,8 @@ export class MoonSimulator {
       this.earthMesh.visible = !kl;
       this.klGround.visible = kl;
       for (const sp of this.klCompass) sp.visible = kl;
-      this.orbitLine.visible = !kl;
-      this.earthOrbitLine.visible = !kl;
+      this.orbitLine.visible = !kl && this.toggles.moonOrbit;
+      this.earthOrbitLine.visible = !kl && this.toggles.earthOrbit;
       if (kl) {
         this.moonRing.visible = this.earthRing.visible = this.eclipticDisc.visible = false;
         this.sunLine.visible = this.moonLine.visible = this.inclGroup.visible = false;
